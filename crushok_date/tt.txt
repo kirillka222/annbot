@@ -1,0 +1,290 @@
+BOT_TOKEN=8964780430:AAHU_FaF4clf72F1u_xtDtD_twa7ZXSARA8
+ADMIN_IDS=7241565564
+DB_PATH=crushok.db
+START_COINS=0
+VIEW_COST=1
+REVEAL_AUTHOR_COST=50
+UNLOCK_CIRCLES_COST=40
+SEARCH_DELAY_SECONDS=5
+
+FORCE_SUB_AFTER_VIEWS=2
+FORCE_SUB_COOLDOWN_HOURS=24
+
+GATE_PENDING_TTL_MINUTES=180
+GATE_HINT_COOLDOWN_SECONDS=20
+LIKE_REWARD=0
+LIKE_NOTIFY=True
+ADMIN_CIRCLES_PER_PAGE=5
+
+# Каналы для подписки
+CHANNELS=@channel1|Канал 1|https://t.me/channel1,@channel2|Канал 2|https://t.me/channel2
+
+SPONSORS=@altyshka188|Спонсор 1|https://t.me/altyshka188
+
+SUBGRAM_API_KEY=c63aa3fb4702519e2bfd538cd1e5cd61a85bd4a6c33d4d8f0e96bd0f897e4cce
+FLYER_API_KEY=FL-reLiZC-YmknRr-pQIboL-bDBqWx
+BOTOHUB_API_KEY=62fc944c-970e-4f54-9b0c-35fdabfe2d4b
+
+# Обязательная подписка
+FORCE_SUBSCRIPTION=False
+ADS_AFTER_VIEWS=2
+
+
+# ===== КАСТОМНЫЕ ПРЕМИУМ ЭМОДЗИ =====
+# Получить ID через @getidsbot (отправь ему премиум эмодзи)
+# Если не заданы - будут использоваться обычные эмодзи
+#
+# ВАЖНО: один ключ не должен встречаться дважды - .env берёт ПОСЛЕДНЕЕ
+# значение, и более раннее просто теряется. Дубли ниже закомментированы,
+# рабочим оставлено то значение, которое и так было в силе.
+
+# ID кастомных эмодзи для кнопок
+ICON_EMOJI_LIKE=5307804022726467465
+ICON_EMOJI_DISLIKE=5346076867143147808
+ICON_EMOJI_NEXT=5193191330079062069
+ICON_EMOJI_REVEAL=5296369303661067030
+ICON_EMOJI_MORE=5307843983102204243
+ICON_EMOJI_VIDEO=5467538555158943525
+
+ICON_EMOJI_ANKETA=5843457994397849034
+ICON_EMOJI_PROFILE=5260399854500191689
+ICON_EMOJI_TASKS=5258057130228849960
+ICON_EMOJI_RECORD=5913334303395156190
+ICON_EMOJI_FILL=6032693626394382504
+
+ICON_EMOJI_PROFILES=5280912687025369354
+ICON_EMOJI_USER=5280655263865513608
+ICON_EMOJI_AUTHOR_VIEWS=6032625495328165724
+ICON_EMOJI_CIRCLE_VIEWS=5199552030615558774
+ICON_EMOJI_FRIENDS=5303328645329209869
+ICON_EMOJI_ADMIN=5778423822940114949
+
+# Бывшие дубли. Оставлено последнее значение - именно оно и работало.
+# Раскомментируйте нужное, если хотите вернуть более раннее.
+# ICON_EMOJI_COIN=5199552030615558774
+# ICON_EMOJI_COIN=5424885441100782420
+ICON_EMOJI_COIN=5463289097336405244
+
+# ICON_EMOJI_UPLOAD=5882207227997066107
+ICON_EMOJI_UPLOAD=5913334303395156190
+
+# ICON_EMOJI_SHOP=5958376256788502078
+ICON_EMOJI_SHOP=5463289097336405244
+
+# ICON_EMOJI_BALANCE=5260399854500191689
+ICON_EMOJI_BALANCE=5312043357311111246
+
+# ID для приветствия.
+# Комментарии вынесены на отдельные строки: в конце строки со значением
+# они рискуют попасть внутрь значения, и тогда ID перестанет читаться.
+# ❤️ (первый)
+ICON_EMOJI_WELCOME=5292176676845806393
+# 👤 (записать кружок)
+ICON_EMOJI_USER_GREETING=5947389090495204484
+# ➡️ (стрелка)
+ICON_EMOJI_ARROW=5226501399914755198
+
+ICON_EMOJI_SPONSOR=5796440171364749940
+
+# ===== ПРЕМИУМ ЭМОДЗИ ДЛЯ ПРОФИЛЯ =====
+ICON_EMOJI_MY_CIRCLES=5874960879434338403
+ICON_EMOJI_MY_ANKETA=6032693626394382504
+ICON_EMOJI_BUY_VIEWS=5463289097336405244
+
+# ===== ПРЕМИУМ ЭМОДЗИ ДЛЯ МАГАЗИНА =====
+ICON_EMOJI_COURSE=5312212278374861302
+ICON_EMOJI_PURCHASE=5310191758255099001
+
+# ===== ПРЕМИУМ ЭМОДЗИ ДЛЯ АНКЕТЫ =====
+ICON_EMOJI_NO_ANKETA=6032693626394382504
+ICON_EMOJI_FILL_ANKETA=5258430848218176413
+
+# ===== ПРЕМИУМ ЭМОДЗИ ДЛЯ АНКЕТ =====
+ICON_EMOJI_DESC=5463289097336405244
+ICON_EMOJI_PRICE=5463289097336405244
+ICON_EMOJI_BOUGHT=5463289097336405244
+ICON_EMOJI_CIRCLES_AUTHOR=5463289097336405244
+ICON_EMOJI_MALE=5463289097336405244
+ICON_EMOJI_INFO=5463289097336405244
+ICON_EMOJI_BUY=5463289097336405244
+
+ICON_EMOJI_CIRCLE_VIDEO=5235837920081887219
+ICON_EMOJI_CALENDAR=5413879192267805083
+
+# ===== ЭМОДЗИ ЛЕНТЫ И КНОПОК ПОД АНКЕТОЙ =====
+ICON_EMOJI_MESSAGE=5443038326535759644
+ICON_EMOJI_MATCHES=5765017520612315383
+ICON_EMOJI_REPORT=5447644880824181073
+ICON_EMOJI_COLLAPSE=5192829775437117939
+ICON_EMOJI_BIO=5258503720928288433
+ICON_EMOJI_SLEEP=5886366951067883092
+
+# Заголовок экрана «Твоя анкета» — отдельный ключ, ни с чем не пересекается
+ICON_EMOJI_ANKETA_HEADER=5280912687025369354
+# «Просмотрено анкет» в статистике анкеты
+ICON_EMOJI_VIEWED=6032625495328165724
+# Имя и возраст на экране «Твоя анкета»
+ICON_EMOJI_ANKETA_NAME=5280655263865513608
+# Строка «Ищешь: ...» на экране «Твоя анкета»
+ICON_EMOJI_LOOKING=5339220291157500400
+# Строка «Анкет сегодня: N»
+ICON_EMOJI_DAILY_LIMIT=5877530150345641603
+# Кнопки под анкетой
+ICON_EMOJI_FAQ=5258328383183396223
+ICON_EMOJI_RULES=5258362429389152256
+ICON_EMOJI_BUY_PREMIUM=5463289097336405244
+# «Анкета скрыта»
+ICON_EMOJI_HIDDEN=5303367574912779117
+# «Взаимная симпатия!»
+ICON_EMOJI_MATCH_HEADER=5461151367559141950
+
+# «Анкеты закончились»
+ICON_EMOJI_EMPTY_FEED=5303367574912779117
+# «Новых симпатий нет»
+ICON_EMOJI_NO_MATCHES=5330353898110592104
+
+# Сердце в заголовке «Твоя анкета кому-то понравилась»
+ICON_EMOJI_LIKE_HEADER=5343726841427405712
+
+# «Тебя лайкнули» в разделе «Мои симпатии»
+ICON_EMOJI_LIKED_YOU=5472019095106886003
+
+# Премиум-эмодзи в списке привилегий подписки
+ICON_EMOJI_PERK_UNLIMITED=
+ICON_EMOJI_PERK_BACK=5888484185261216745
+ICON_EMOJI_PERK_BOOST=5258203794772085854
+ICON_EMOJI_PERK_WRITE=5253742260054409879
+ICON_EMOJI_PERK_NOSUB=5240241223632954241
+ICON_EMOJI_PERK_BADGE=5463289097336405244
+
+# Заголовок мастера «Давай создадим твою анкету»
+ICON_EMOJI_WIZARD=5334882760735598374
+
+# Кнопки меню «Моя анкета»
+ICON_EMOJI_EDIT=5879841310902324730
+ICON_EMOJI_HIDE=5832546462478635761
+# Имя на экране «Твой профиль» (/profile)
+ICON_EMOJI_PROFILE_NAME=5280655263865513608
+
+# Пол перед именем в анкете
+ICON_EMOJI_GENDER_MALE=5967800016331346187
+ICON_EMOJI_GENDER_FEMALE=5994809115740737538
+
+ICON_EMOJI_CONTACT=5260399854500191689
+ICON_EMOJI_CONTACT_COIN=5958376256788502078
+
+# ID премиум эмодзи для уведомлений
+ICON_EMOJI_NOTIFICATION=5258012149036365477
+
+ICON_EMOJI_CIRCLE_VIEWS_COUNT=
+
+# Тут нужен ID премиум эмодзи, а не сам символ - иначе подставится
+# обычный эмодзи. Оставлено как было, работает как запасной вариант.
+ICON_EMOJI_LINK=🔗
+
+# Для оплаты через Telegram Stars провайдер не нужен
+PAYMENTS_PROVIDER_TOKEN=
+
+# Цвета кнопок (green, red, blue, yellow, white)
+BUTTON_COLOR_LIKE=green
+BUTTON_COLOR_DISLIKE=red
+BUTTON_COLOR_NEXT=green
+
+
+# ===== ЛЕНТА АНКЕТ =====
+# Сколько анкет в сутки без премиума
+DAILY_PROFILE_LIMIT=30
+# Сколько первых лайков сопровождать пояснением про симпатию
+LIKE_HINT_TIMES=1
+# Раз во сколько часов напоминать о непросмотренных лайках
+LIKES_DIGEST_HOURS=4
+# Зазывающие сообщения с кнопкой «Глянуть». 0 - выключить
+TEASER_HOURS=2
+# Не звать тех, кто заходил в бота за последние N часов
+TEASER_INACTIVE_HOURS=2
+# Прогонять ли обязательную подписку перед лентой анкет
+DATING_FORCE_SUB=True
+
+# ===== АНКЕТА =====
+MIN_AGE=16
+MAX_AGE=99
+# Длительность кружка, секунды
+MIN_CIRCLE_SECONDS=5
+MAX_CIRCLE_SECONDS=60
+# Длина описания «о себе»
+BIO_MAX_LENGTH=50
+# Длина сообщения, которое уходит вместе с лайком
+MESSAGE_MAX_LENGTH=100
+
+# ===== ЗНАКОМСТВО НОВИЧКА (секунды) =====
+# Первый кружок, второй кружок, предложение создать анкету
+ONBOARDING_FIRST_DELAY=5
+ONBOARDING_SECOND_DELAY=7
+ONBOARDING_CTA_DELAY=5
+# Какие анкеты показывать новичку: user_id через запятую.
+# Пусто — случайные (сначала женская, потом мужская)
+ONBOARDING_PROFILES=
+
+# ===== ПРОВЕРКА ЛИЦА НА КРУЖКЕ =====
+# Требует: pip install opencv-python-headless
+FACE_CHECK_ENABLED=True
+# Сколько кадров смотреть и в скольких найти лицо
+FACE_CHECK_FRAMES=8
+FACE_CHECK_MIN_HITS=1
+
+# ===== МОДЕРАЦИЯ =====
+# Выключена: анкета сразу попадает в ленту.
+# True - анкеты уходят на проверку в /moderation
+MODERATION_ENABLED=False
+
+# Куда писать забаненным пользователям
+SUPPORT_USERNAME=@crushokhelpik
+# Цена снятия блокировки в звёздах. 0 - кнопку не показывать
+UNBAN_PRICE_STARS=29
+
+# ===== ТОП НЕДЕЛИ =====
+# Призы победителям, дней премиума. 0 - без награды
+TOP_PRIZE_FIRST=7
+TOP_PRIZE_SECOND=3
+TOP_PRIZE_THIRD=1
+# Эмодзи топа
+ICON_EMOJI_CUP=5409008750893734809
+ICON_EMOJI_TOP=5843553939672274145
+# Медали за места
+ICON_EMOJI_PLACE_1=5440539497383087970
+ICON_EMOJI_PLACE_2=5447203607294265305
+ICON_EMOJI_PLACE_3=5282750778409233531
+# Значок чемпиона. Сейчас не используется, а этот ID Telegram не знает —
+# оставлен пустым, чтобы не сыпать ошибкой при каждом запуске.
+ICON_EMOJI_CHAMPION=
+# Счётчик участников и таймер сезона
+ICON_EMOJI_MEMBERS=5944970130554359187
+ICON_EMOJI_TIMER=5451732530048802485
+
+# ===== БУСТ АНКЕТЫ =====
+# Сколько минут анкета держится в начале ленты
+BOOST_MINUTES=30
+# Цена буста в звёздах (у премиума — один бесплатный буст в сутки)
+BOOST_PRICE_STARS=29
+# Эмодзи кнопки буста
+ICON_EMOJI_BOOST=
+
+# ===== ПРЕМИУМ-ПОДПИСКА =====
+# Цены в Telegram Stars
+PREMIUM_PRICE_DAY=29
+PREMIUM_PRICE_WEEK=99
+PREMIUM_PRICE_MONTH=249
+# Бессрочная подписка (заменила годовую)
+PREMIUM_PRICE_LIFETIME=549
+# Проценты выгоды в подписи тарифа. 0 - не показывать.
+# Задаются вручную: круглые числа выглядят понятнее расчётных.
+PREMIUM_DISCOUNT_MONTH=70
+PREMIUM_DISCOUNT_LIFETIME=85
+# Бесплатный премиум за все задания (выдаётся один раз)
+TASKS_PREMIUM_DAYS=3
+
+# ===== СТАРЫЙ РЕЖИМ «ПРОСТО КРУЖКИ» =====
+# Платная лента кружков из прежней версии и рассылка о новых кружках.
+# Выключены: основной сценарий - анкеты знакомств.
+ENABLE_CIRCLES_FEED=False
+CIRCLE_NOTIFICATIONS=False

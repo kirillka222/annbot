@@ -1,0 +1,9 @@
+aiogram==3.30.0
+aiosqlite==0.20.0
+python-dotenv==1.0.1
+aiohttp==3.9.5
+flyerapi==1.1.0
+# Проверка лица на кружке (FACE_CHECK_ENABLED)
+opencv-python-headless==4.10.0.84
+# NSFW-проверка кружка (NSFW_CHECK_ENABLED)
+nudenet==3.4.2
