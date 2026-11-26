@@ -1944,6 +1944,7 @@ async def _anketa_kb(profile: dict) -> InlineKeyboardMarkup:
         premium_text = "Купить премиум"
 
     premium = InlineKeyboardButton(text=premium_text, callback_data="prem:menu")
+    premium.style = "success"
     if config.icon_buy_premium:
         premium.icon_custom_emoji_id = config.icon_buy_premium
 
