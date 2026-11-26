@@ -2,8 +2,7 @@
 handlers/moderation.py — проверка анкет админом.
 
 Новая анкета не попадает в ленту, пока её не одобрят. Команда /moderation
-показывает очередь по одной: сначала текст анкеты, затем сам кружок с
-кнопками решения под ним — ровно так, как анкету увидят пользователи.
+показывает очередь по одной: фото с подписью или кружок с описанием ниже.
 
 Решения:
   ✅ Одобрить  — анкета уходит в ленту, автору приходит уведомление;
@@ -15,6 +14,7 @@ import html
 import logging
 
 from aiogram import Bot, F, Router
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command
 from aiogram.types import (
     CallbackQuery,
@@ -36,7 +36,7 @@ LOOKING_TEXT = {"male": "парней", "female": "девушек", "any": "вс
 
 # Причины отклонения: код → (текст админу, текст автору анкеты)
 REJECT_REASONS = {
-    "face": ("Не видно лица", "на кружке не видно лица"),
+    "face": ("Не видно лица", "на фото или кружке не видно лица"),
     "adult": ("Материал 18+", "недопустимое содержимое"),
     "ads": ("Реклама или спам", "реклама или спам"),
     "minor": ("Похоже на ребёнка", "анкета не прошла проверку возраста"),
@@ -75,31 +75,31 @@ def format_for_admin(profile: dict, position: int, total: int) -> str:
     return text
 
 
-def decision_kb(user_id: int) -> InlineKeyboardMarkup:
+def decision_kb(user_id: int, revision: int) -> InlineKeyboardMarkup:
     approve = InlineKeyboardButton(
-        text="✅ Одобрить", callback_data=f"mod:ok:{user_id}"
+        text="✅ Одобрить", callback_data=f"mod:ok:{user_id}:{revision}"
     )
     approve.style = "success"
 
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [approve, InlineKeyboardButton(
-                text="❌ Отклонить", callback_data=f"mod:no:{user_id}"
+                text="❌ Отклонить", callback_data=f"mod:no:{user_id}:{revision}"
             )],
             [
-                InlineKeyboardButton(text="🚫 Бан", callback_data=f"mod:ban:{user_id}"),
+                InlineKeyboardButton(text="🚫 Бан", callback_data=f"mod:ban:{user_id}:{revision}"),
                 InlineKeyboardButton(text="⏭ Пропустить", callback_data="mod:next"),
             ],
         ]
     )
 
 
-def reasons_kb(user_id: int) -> InlineKeyboardMarkup:
+def reasons_kb(user_id: int, revision: int) -> InlineKeyboardMarkup:
     rows = [
-        [InlineKeyboardButton(text=title, callback_data=f"mod:why:{code}:{user_id}")]
+        [InlineKeyboardButton(text=title, callback_data=f"mod:why:{code}:{user_id}:{revision}")]
         for code, (title, _) in REJECT_REASONS.items()
     ]
-    rows.append([InlineKeyboardButton(text="« Назад", callback_data=f"mod:card:{user_id}")])
+    rows.append([InlineKeyboardButton(text="« Назад", callback_data=f"mod:card:{user_id}:{revision}")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -109,40 +109,32 @@ def reasons_kb(user_id: int) -> InlineKeyboardMarkup:
 
 async def send_next_pending(bot: Bot, chat_id: int, admin_id: int) -> None:
     """Показывает следующую анкету из очереди на модерацию."""
-    queue = await dating_db.moderation_queue(limit=1)
-    total = await dating_db.moderation_count()
+    from handlers.dating import is_invalid_profile_media, send_anketa_card
 
-    if not queue:
-        await bot.send_message(
-            chat_id,
-            "✅ <b>Очередь пуста</b>\n\nВсе анкеты проверены.",
-            parse_mode="HTML",
-        )
-        return
-
-    profile = queue[0]
+    while queue := await dating_db.moderation_queue(limit=1):
+        profile = queue[0]
+        user_id = profile["user_id"]
+        revision = profile["moderation_revision"]
+        total = await dating_db.moderation_count()
+        try:
+            await send_anketa_card(
+                bot, chat_id, profile, format_for_admin(profile, 1, total), decision_kb(user_id, revision),
+            )
+            return
+        except TelegramBadRequest as exc:
+            if not is_invalid_profile_media(exc):
+                raise
+            logger.warning("Вложение анкеты %s не открывается на модерации", user_id)
+            if await dating_db.set_moderation(
+                user_id, dating_db.MOD_REJECTED, "фото или кружок не открывается", revision=revision,
+            ):
+                await bot.send_message(
+                    chat_id, "⚠️ Фото или кружок не открывается. Анкета отклонена.",
+                )
 
     await bot.send_message(
-        chat_id, format_for_admin(profile, 1, total), parse_mode="HTML"
+        chat_id, "✅ <b>Очередь пуста</b>\n\nВсе анкеты проверены.", parse_mode="HTML",
     )
-
-    try:
-        await bot.send_video_note(
-            chat_id,
-            profile["video_note_id"],
-            reply_markup=decision_kb(profile["user_id"]),
-        )
-    except Exception as e:
-        # Кружок мёртв — анкету пропускаем и снимаем с публикации
-        logger.warning("Битый кружок в модерации у %s: %s", profile["user_id"], e)
-        await dating_db.set_moderation(
-            profile["user_id"], dating_db.MOD_REJECTED, "кружок не читается"
-        )
-        await dating_db.update_field(profile["user_id"], "video_note_id", None)
-        await bot.send_message(
-            chat_id, "⚠️ Кружок не открывается — анкета отклонена автоматически."
-        )
-        await send_next_pending(bot, chat_id, admin_id)
 
 
 @router.message(Command("moderation"))
@@ -181,7 +173,7 @@ async def cmd_mod_stats(message: Message) -> None:
         f"🔍 <b>Модерация</b>\n\n"
         f"⏳ Ждут проверки: <b>{pending}</b>\n"
         f"✅ Одобрено и активно: <b>{stats['active']}</b>\n"
-        f"🪪 Всего анкет с кружком: <b>{stats['profiles']}</b>\n\n"
+        f"🪪 Всего анкет с фото или кружком: <b>{stats['profiles']}</b>\n\n"
         f"Открыть очередь: /moderation",
         parse_mode="HTML",
     )
@@ -207,33 +199,36 @@ async def cb_moderation(callback: CallbackQuery, bot: Bot) -> None:
         await send_next_pending(bot, chat_id, callback.from_user.id)
         return
 
+    if len(parts) != (5 if action == "why" else 4):
+        await callback.answer("Открой /moderation, чтобы увидеть актуальную анкету.", show_alert=True)
+        return
+
+    user_id, revision = map(int, parts[-2:])
+
     # Показать варианты причин отклонения
     if action == "no":
-        user_id = int(parts[2])
         await callback.answer()
         try:
-            await callback.message.edit_reply_markup(reply_markup=reasons_kb(user_id))
+            await callback.message.edit_reply_markup(reply_markup=reasons_kb(user_id, revision))
         except Exception:
             pass
         return
 
     # Вернуться от причин к решению
     if action == "card":
-        user_id = int(parts[2])
         await callback.answer()
         try:
-            await callback.message.edit_reply_markup(reply_markup=decision_kb(user_id))
+            await callback.message.edit_reply_markup(reply_markup=decision_kb(user_id, revision))
         except Exception:
             pass
         return
 
     # Одобрение
     if action == "ok":
-        user_id = int(parts[2])
-        ok = await dating_db.set_moderation(user_id, dating_db.MOD_APPROVED)
+        ok = await dating_db.set_moderation(user_id, dating_db.MOD_APPROVED, revision=revision)
 
         if not ok:
-            await callback.answer("Анкету уже проверил другой админ", show_alert=True)
+            await callback.answer("Анкета обновилась или уже проверена", show_alert=True)
             return
 
         await callback.answer("Одобрено")
@@ -260,17 +255,16 @@ async def cb_moderation(callback: CallbackQuery, bot: Bot) -> None:
 
     # Отклонение с причиной
     if action == "why":
-        code, user_id = parts[2], int(parts[3])
+        code = parts[2]
         admin_title, user_reason = REJECT_REASONS.get(code, REJECT_REASONS["other"])
 
         ok = await dating_db.set_moderation(
-            user_id, dating_db.MOD_REJECTED, admin_title
+            user_id, dating_db.MOD_REJECTED, admin_title, revision=revision
         )
         if not ok:
-            await callback.answer("Анкету уже проверил другой админ", show_alert=True)
+            await callback.answer("Анкета обновилась или уже проверена", show_alert=True)
             return
 
-        await dating_db.set_active(user_id, False)
         await callback.answer("Отклонено")
 
         try:
@@ -289,7 +283,7 @@ async def cb_moderation(callback: CallbackQuery, bot: Bot) -> None:
                 "❌ <b>Анкета не прошла модерацию</b>\n\n"
                 f"Причина: {esc(user_reason)}.\n\n"
                 "Заполните анкету заново — команда /anketa. "
-                "Запишите кружок при хорошем свете, чтобы было видно лицо.",
+                "Добавьте фото или кружок, на котором хорошо видно лицо.",
                 parse_mode="HTML",
             )
         except Exception:
@@ -300,14 +294,11 @@ async def cb_moderation(callback: CallbackQuery, bot: Bot) -> None:
 
     # Бан
     if action == "ban":
-        user_id = int(parts[2])
-        await dating_db.set_moderation(user_id, dating_db.MOD_REJECTED, "бан")
-        await dating_db.set_active(user_id, False)
-
-        try:
-            await db.set_banned(user_id, True)
-        except Exception as e:
-            logger.warning("Не удалось забанить %s: %s", user_id, e)
+        if not await dating_db.set_moderation(
+            user_id, dating_db.MOD_REJECTED, "бан", revision=revision, ban=True,
+        ):
+            await callback.answer("Анкета обновилась или уже проверена", show_alert=True)
+            return
 
         await callback.answer("Забанен", show_alert=True)
         try:

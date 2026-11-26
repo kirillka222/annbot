@@ -117,7 +117,8 @@ CREATE TABLE IF NOT EXISTS ref_bio_checks (
     user_id     INTEGER PRIMARY KEY,
     found       INTEGER NOT NULL DEFAULT 0,
     rewarded    INTEGER NOT NULL DEFAULT 0,
-    checked_at  INTEGER
+    checked_at  INTEGER,
+    present_since INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS user_streaks (
@@ -176,11 +177,6 @@ CREATE TABLE IF NOT EXISTS user_bought_views (
 );
 """
 
-DEFAULT_TASKS = [
-    ("invite_friend", "🤝 Пригласи друга по своей ссылке", 3),
-    ("subscribe_channels", "📢 Подпишись на каналы", 2),
-]
-
 DEFAULT_SHOP_ITEMS = [
     ("boost_24h", "🚀 Буст кружка на 24ч", 30, "Твой кружок будет чаще показываться другим"),
     ("vip_badge", "⭐ VIP-значок в профиле", 50, "Отметка VIP рядом с твоим именем"),
@@ -218,6 +214,10 @@ async def init_db() -> None:
     """Инициализация базы данных с созданием таблиц и дефолтных значений."""
     async with aiosqlite.connect(config.db_path) as db:
         await db.executescript(SCHEMA)
+
+        cur = await db.execute("PRAGMA table_info(ref_bio_checks)")
+        if "present_since" not in {row[1] for row in await cur.fetchall()}:
+            await db.execute("ALTER TABLE ref_bio_checks ADD COLUMN present_since INTEGER")
 
         # МИГРАЦИЯ: добавляем колонку gender, если её нет
         try:
@@ -269,11 +269,6 @@ async def init_db() -> None:
             "CREATE INDEX IF NOT EXISTS idx_kruzhki_owner ON kruzhki (owner_id)"
         )
 
-        for task_id, title, reward in DEFAULT_TASKS:
-            await db.execute(
-                "INSERT OR IGNORE INTO tasks (task_id, title, reward) VALUES (?, ?, ?)",
-                (task_id, title, reward),
-            )
         for item_id, title, cost, desc in DEFAULT_SHOP_ITEMS:
             await db.execute(
                 "INSERT OR IGNORE INTO shop_items (item_id, title, cost, description) "
@@ -704,18 +699,16 @@ async def is_task_done(user_id: int, task_id: str) -> bool:
 
 async def complete_task(user_id: int, task_id: str, reward: int) -> bool:
     """Выполнить задание (если еще не выполнено). Возвращает True, если задание выполнено сейчас."""
-    if await is_task_done(user_id, task_id):
-        return False
     async with aiosqlite.connect(config.db_path) as db:
-        await db.execute(
-            "INSERT INTO user_tasks (user_id, task_id, completed_at) VALUES (?, ?, ?)",
-            (user_id, task_id, int(time.time())),
-        )
-        await db.execute(
-            "UPDATE users SET coins = coins + ? WHERE user_id = ?", (reward, user_id)
-        )
+        cur = await db.execute(
+            "INSERT OR IGNORE INTO user_tasks (user_id, task_id, completed_at) "
+            "SELECT ?, ?, ? WHERE EXISTS (SELECT 1 FROM users WHERE user_id=?)",
+            (user_id, task_id, int(time.time()), user_id))
+        if not cur.rowcount:
+            return False
+        await db.execute("UPDATE users SET coins=coins+? WHERE user_id=?", (reward,user_id))
         await db.commit()
-    return True
+        return True
 
 
 async def referral_count(user_id: int) -> int:
@@ -1172,46 +1165,49 @@ async def add_sponsor_reward(user_id: int, sponsor_id: str) -> None:
 
 # ========== ЗАДАНИЯ: РЕФЕРАЛЬНАЯ ССЫЛКА В БИО ==========
 
-async def check_ref_in_bio(user_id: int) -> bool:
-    """Проверить, есть ли реферальная ссылка в био (сохраненная проверка)."""
-    async with aiosqlite.connect(config.db_path) as db:
-        cur = await db.execute(
-            "SELECT 1 FROM ref_bio_checks WHERE user_id = ? AND found = 1",
-            (user_id,)
-        )
-        row = await cur.fetchone()
-        return row is not None
-
-
-async def is_ref_bio_rewarded(user_id: int) -> bool:
-    """Проверить, получал ли пользователь награду за реферальную ссылку в био."""
-    async with aiosqlite.connect(config.db_path) as db:
-        cur = await db.execute(
-            "SELECT 1 FROM ref_bio_checks WHERE user_id = ? AND rewarded = 1",
-            (user_id,)
-        )
-        row = await cur.fetchone()
-        return row is not None
-
-
-async def set_ref_bio_rewarded(user_id: int) -> None:
-    """Отметить, что пользователь получил награду за реферальную ссылку в био."""
+async def record_ref_bio_check(
+    user_id: int, found: bool, checked_at: int, max_gap: int
+) -> int | None:
+    """Возвращает начало отсчёта после проверки ссылки."""
     async with aiosqlite.connect(config.db_path) as db:
         await db.execute(
-            "INSERT OR REPLACE INTO ref_bio_checks (user_id, found, rewarded, checked_at) VALUES (?, 1, 1, ?)",
-            (user_id, int(time.time()))
+            """
+            INSERT INTO ref_bio_checks (user_id, found, checked_at, present_since)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET
+                found = excluded.found,
+                checked_at = excluded.checked_at,
+                present_since = CASE
+                    WHEN excluded.found = 0 THEN NULL
+                    WHEN ref_bio_checks.checked_at >= excluded.checked_at - ?
+                        THEN COALESCE(ref_bio_checks.present_since, excluded.checked_at)
+                    ELSE excluded.checked_at
+                END
+            """,
+            (user_id, found, checked_at, checked_at if found else None, max_gap),
         )
+        cur = await db.execute(
+            "SELECT present_since FROM ref_bio_checks WHERE user_id = ?", (user_id,)
+        )
+        row = await cur.fetchone()
         await db.commit()
+        return row[0]
 
 
-async def remove_ref_bio_reward(user_id: int) -> None:
-    """Отозвать награду за реферальную ссылку в био."""
+async def pending_ref_bio_checks(due_at: int) -> list[int]:
+    """Возвращает пользователей, чей активный отсчёт пора перепроверить."""
     async with aiosqlite.connect(config.db_path) as db:
-        await db.execute(
-            "UPDATE ref_bio_checks SET rewarded = 0, found = 0 WHERE user_id = ?",
-            (user_id,)
+        cur = await db.execute(
+            """
+            SELECT b.user_id
+            FROM ref_bio_checks b JOIN users u ON u.user_id = b.user_id
+            WHERE b.present_since IS NOT NULL AND b.checked_at <= ?
+              AND COALESCE(u.tasks_reward_claimed, 0) = 0 AND u.banned = 0
+            ORDER BY b.checked_at
+            """,
+            (due_at,),
         )
-        await db.commit()
+        return [row[0] for row in await cur.fetchall()]
 
 
 # ========== ЗАДАНИЯ: СТРИК (ДНИ ПОДРЯД) ==========

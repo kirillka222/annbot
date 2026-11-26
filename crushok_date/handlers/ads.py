@@ -121,16 +121,7 @@ async def check_subscription(callback: CallbackQuery, bot: Bot) -> None:
 
     if all_subscribed:
         await callback.message.delete()
-        awarded = await db.complete_task(user_id, "subscribe_channels", 2)
-        if awarded:
-            await callback.message.answer(
-                "✅ Спасибо за подписку! Продолжайте просмотр!\n"
-                f"🎁 +2 монеты за подписку!"
-            )
-        else:
-            await callback.message.answer(
-                "✅ Спасибо за подписку! Продолжайте просмотр!"
-            )
+        await callback.message.answer("✅ Спасибо за подписку! Продолжайте просмотр!")
 
         # Продолжаем просмотр
         from handlers.browse import _next_kruzhok_no_delay

@@ -109,46 +109,32 @@ def _extract_frames(path: str, count: int) -> list[str]:
         capture.release()
 
 
-def _detect_in_file(path: str, frames: int, threshold: float) -> bool | None:
-    """Ищет явную наготу в кадрах видео. None — проверить не удалось.
-
-    True возвращается, только если хотя бы один кадр дал результат выше
-    threshold по одному из EXPLICIT_LABELS — так одиночный шумовой всплеск
-    на грани порога не решает исход.
-    """
+def _detect_in_file(path: str, frames: int, threshold: float, photo: bool) -> bool | None:
+    """Проверяет фото или кадры из кружка. None — проверить не удалось."""
     detector = _get_detector()
     if detector is None:
         return None
 
-    frame_paths = _extract_frames(path, frames)
-    if not frame_paths:
-        return None
+    images = [path] if photo else _extract_frames(path, frames)
+    checked = False
+    for image in images:
+        try:
+            results = detector.detect(image)
+        except Exception as exc:
+            logger.debug("NudeNet не смог обработать изображение: %s", exc)
+            continue
+        checked = True
+        if any(
+            item.get("class") in EXPLICIT_LABELS and item.get("score", 0.0) >= threshold
+            for item in results
+        ):
+            return True
 
-    try:
-        for frame_path in frame_paths:
-            try:
-                results = detector.detect(frame_path)
-            except Exception as e:
-                logger.debug("NudeNet не смог обработать кадр: %s", e)
-                continue
-
-            for item in results:
-                label = item.get("class", "")
-                score = item.get("score", 0.0)
-                if label in EXPLICIT_LABELS and score >= threshold:
-                    return True
-
-        return False
-    finally:
-        for frame_path in frame_paths:
-            try:
-                os.remove(frame_path)
-            except OSError:
-                pass
+    return False if checked else None
 
 
-async def has_explicit_content(bot: Bot, file_id: str) -> bool | None:
-    """Есть ли на кружке откровенный контент. None — проверка невозможна.
+async def has_explicit_content(bot: Bot, file_id: str, *, photo: bool = False) -> bool | None:
+    """Есть ли на фото или кружке откровенный контент. None — проверка невозможна.
 
     None означает «не смогли проверить» (нет nudenet, не скачалось видео,
     битый файл) — в этом случае кружок пропускаем, как и в video_notes.py:
@@ -166,7 +152,7 @@ async def has_explicit_content(bot: Bot, file_id: str) -> bool | None:
         return None
 
     tmp_dir = tempfile.mkdtemp(prefix="nsfw_")
-    path = os.path.join(tmp_dir, "note.mp4")
+    path = os.path.join(tmp_dir, "photo.jpg" if photo else "note.mp4")
 
     try:
         await bot.download(file_id, destination=path)
@@ -177,9 +163,10 @@ async def has_explicit_content(bot: Bot, file_id: str) -> bool | None:
             path,
             config.nsfw_check_frames,
             config.nsfw_check_threshold,
+            photo,
         )
     except Exception as e:
-        logger.warning("Не удалось проверить кружок на NSFW: %s", e)
+        logger.warning("Не удалось проверить медиа анкеты на NSFW: %s", e)
         return None
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)

@@ -20,8 +20,9 @@ def _create_btn(text: str, emoji_id: str = None, style: str = None) -> KeyboardB
 # В подписях главного меню обычных эмодзи нет: слева от текста стоит
 # премиум-эмодзи (icon_custom_emoji_id), и обычный давал бы дубль.
 BTN_SEARCH = "Смотреть анкеты"
+BTN_INCOMING = "Меня оценили"
 BTN_MY_ANKETA = "Моя анкета"
-BTN_MATCHES = "Мои симпатии"
+BTN_MATCHES = "Взаимные симпатии"
 BTN_SLEEP = "Отдохнуть"   # осталось для совместимости, из меню убрано
 BTN_TOP = "Топ"
 BTN_CIRCLES = "🎥 Смотреть кружки"
@@ -40,6 +41,7 @@ BTN_GIFT = "🎁"
 # давал бы дубль.
 BTN_EDIT_ANKETA = "Изменить анкету"
 BTN_NEW_CIRCLE = "Перезаписать кружок"
+BTN_NEW_MEDIA = "Заменить фото или кружок"
 BTN_HIDE = "Скрыть анкету"
 BTN_SHOW = "👀 Снова показывать анкету"
 
@@ -52,6 +54,8 @@ BTN_LOOK_ANY = "🤝 Всех"
 BTN_SKIP = "⏭ Пропустить"
 BTN_CONFIRM_YES = "✅ Всё верно"
 BTN_CONFIRM_REDO = "🔄 Заполнить заново"
+BTN_CONFIRM_VIDEO_REDO = "🎥 Заменить кружок"
+BTN_CONFIRM_MEDIA_REDO = "🔄 Заменить фото или кружок"
 
 
 # ==========================================================================
@@ -62,14 +66,17 @@ MAIN_MENU = ReplyKeyboardMarkup(
     keyboard=[
         [_create_btn(BTN_SEARCH, config.icon_anketa, "success")],
         [
-            _create_btn(BTN_MY_ANKETA, config.icon_profile),
+            _create_btn(BTN_INCOMING, config.icon_liked_you),
             _create_btn(BTN_MATCHES, config.icon_matches),
         ],
         [
+            _create_btn(BTN_MY_ANKETA, config.icon_profile),
             _create_btn(BTN_TOP, config.icon_top),
-            _create_btn(BTN_TASKS, config.icon_tasks),
         ],
-        [_create_btn(BTN_PREMIUM, config.icon_shop, "success")],
+        [
+            _create_btn(BTN_TASKS, config.icon_tasks),
+            _create_btn(BTN_PREMIUM, config.icon_shop),
+        ],
     ],
     resize_keyboard=True,
 )
@@ -118,6 +125,7 @@ SKIP_MENU = ReplyKeyboardMarkup(
 CONFIRM_MENU = ReplyKeyboardMarkup(
     keyboard=[
         [_create_btn(BTN_CONFIRM_YES, None, "success")],
+        [_create_btn(BTN_CONFIRM_MEDIA_REDO)],
         [_create_btn(BTN_CONFIRM_REDO)],
     ],
     resize_keyboard=True,
@@ -125,9 +133,8 @@ CONFIRM_MENU = ReplyKeyboardMarkup(
 
 MY_ANKETA_MENU = ReplyKeyboardMarkup(
     keyboard=[
-        [_create_btn(BTN_EDIT_ANKETA, config.icon_edit)],
-        [_create_btn(BTN_NEW_CIRCLE, config.icon_record)],
-        [_create_btn(BTN_HIDE, config.icon_hide), _create_btn(BTN_BACK)],
+        [_create_btn(BTN_EDIT_ANKETA, config.icon_edit), _create_btn(BTN_HIDE, config.icon_hide)],
+        [_create_btn(BTN_BACK)],
     ],
     resize_keyboard=True,
 )

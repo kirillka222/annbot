@@ -22,6 +22,7 @@ flyer.check(user_id, ...) -> bool:
 Ключ бота: выдаётся в @FlyerServiceBot при добавлении бота.
 """
 
+import asyncio
 import logging
 
 from config import config
@@ -65,13 +66,12 @@ async def check_flyer(user_id: int, language_code: str | None = None) -> bool:
     Возвращает False, если Flyer сам отправил юзеру блок обязательной подписки
     (в этом случае свой контент показывать не нужно).
     """
-    client = _get_client()
-    if client is None:
-        return True
-
     try:
-        result = await client.check(user_id, language_code=language_code)
+        client = _get_client()
+        if client is None:
+            return True
+        result = await asyncio.wait_for(client.check(user_id, language_code=language_code), timeout=8)
         return bool(result)
     except Exception as e:
-        logger.error("Ошибка запроса к Flyer API: %s", e)
+        logger.warning("Ошибка запроса к Flyer API: %s", type(e).__name__)
         return True  # fail-open: сбой сети не должен блокировать пользователей

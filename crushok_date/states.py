@@ -17,7 +17,7 @@ class AnketaStates(StatesGroup):
     waiting_gender = State()
     waiting_looking_for = State()
     waiting_bio = State()
-    waiting_circle = State()
+    waiting_media = State()
     waiting_confirm = State()
 
 
@@ -26,7 +26,8 @@ class EditStates(StatesGroup):
     name = State()
     age = State()
     bio = State()
-    circle = State()
+    media = State()
+    media_confirm = State()
 
 
 class BrowseStates(StatesGroup):

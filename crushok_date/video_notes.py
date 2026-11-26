@@ -1,21 +1,5 @@
-"""
-video_notes.py — работа с «настоящими» кружками (video note).
-
-ГЛАВНОЕ ПРАВИЛО
----------------
-Кружок остаётся кружком (круглый, без чёрных/белых полей) только если
-file_id получен из настоящего video_note и отправлен методом sendVideoNote.
-Если то же самое видео отправить через sendVideo — Telegram покажет обычный
-прямоугольный плеер.
-
-Поэтому в анкету принимается ТОЛЬКО video note:
-  * записанный прямо в чате (иконка микрофона → камера);
-  * либо пересланный из другого чата.
-
-Обычные видео из галереи, файлы, GIF и фото отклоняются на входе — никакой
-конвертации нет намеренно: любой другой источник рано или поздно даёт
-прямоугольную картинку в ленте.
-"""
+"""Работа с настоящими Telegram video_note. В ленту попадает только file_id
+полученного от Telegram кружка; обычные видео не конвертируются."""
 
 import asyncio
 import logging
@@ -120,7 +104,15 @@ def _load_cascades() -> list:
     return _CASCADES
 
 
-def _detect_in_file(path: str, frames: int, min_hits: int) -> bool | None:
+def _frame_has_face(frame, cascades: list) -> bool:
+    gray = cv2.equalizeHist(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY))
+    return any(
+        len(cascade.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=5, minSize=(60, 60)))
+        for cascade in cascades
+    )
+
+
+def _detect_in_file(path: str, frames: int, min_hits: int, photo: bool) -> bool | None:
     """Ищет лицо в кадрах видео. None — проверить не удалось.
 
     Кадры берём равномерно по всей длине: человек может отвернуться в
@@ -129,6 +121,10 @@ def _detect_in_file(path: str, frames: int, min_hits: int) -> bool | None:
     cascades = _load_cascades()
     if not cascades:
         return None
+
+    if photo:
+        image = cv2.imread(path)
+        return _frame_has_face(image, cascades) if image is not None else None
 
     capture = cv2.VideoCapture(path)
     if not capture.isOpened():
@@ -148,17 +144,8 @@ def _detect_in_file(path: str, frames: int, min_hits: int) -> bool | None:
             if not ok:
                 continue
 
-            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-            # Выравниваем гистограмму: кружки часто сняты в контровом свете
-            gray = cv2.equalizeHist(gray)
-
-            for cascade in cascades:
-                found = cascade.detectMultiScale(
-                    gray, scaleFactor=1.1, minNeighbors=5, minSize=(60, 60)
-                )
-                if len(found):
-                    hits += 1
-                    break
+            if _frame_has_face(frame, cascades):
+                hits += 1
 
             if hits >= min_hits:
                 return True
@@ -168,8 +155,8 @@ def _detect_in_file(path: str, frames: int, min_hits: int) -> bool | None:
         capture.release()
 
 
-async def has_face(bot: Bot, file_id: str) -> bool | None:
-    """Есть ли лицо на кружке. None — проверка невозможна.
+async def has_face(bot: Bot, file_id: str, *, photo: bool = False) -> bool | None:
+    """Есть ли лицо на кружке или фото. None — проверка невозможна.
 
     None означает «не смогли проверить» (нет OpenCV, не скачалось видео,
     битый файл) — в этом случае кружок пропускаем: лучше пропустить
@@ -186,7 +173,7 @@ async def has_face(bot: Bot, file_id: str) -> bool | None:
         return None
 
     tmp_dir = tempfile.mkdtemp(prefix="face_")
-    path = os.path.join(tmp_dir, "note.mp4")
+    path = os.path.join(tmp_dir, "photo.jpg" if photo else "note.mp4")
 
     try:
         await bot.download(file_id, destination=path)
@@ -197,9 +184,10 @@ async def has_face(bot: Bot, file_id: str) -> bool | None:
             path,
             config.face_check_frames,
             config.face_check_min_hits,
+            photo,
         )
     except Exception as e:
-        logger.warning("Не удалось проверить лицо на кружке: %s", e)
+        logger.warning("Не удалось проверить лицо в анкете: %s", e)
         return None
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)

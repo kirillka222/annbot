@@ -1,19 +1,4 @@
-"""
-handlers/dating.py — режим знакомств (аналог «Дайвинчика»), где вместо фото
-в анкете стоит КРУЖОК (video note).
-
-Ключевые отличия от обычного бота знакомств:
-  * последний шаг анкеты — не фото, а записанный кружок;
-  * при показе анкеты кружок отправляется методом sendVideoNote, поэтому он
-    остаётся круглым (никакого белого/чёрного фона, как у обычного видео);
-  * подпись к анкете идёт отдельным сообщением — Telegram не поддерживает
-    caption у video note, и это единственный способ показать «настоящий»
-    кружок вместе с текстом.
-
-Схема экрана в ленте:
-    [ кружок — круглое видео ]
-    [ текст анкеты + клавиатура ❤️ 👎 💤 ⚠️ ]
-"""
+"""Анкеты с фото или кружком, лента и симпатии."""
 
 import asyncio
 import html
@@ -24,8 +9,8 @@ import time
 from urllib.parse import quote
 
 from aiogram import Bot, F, Router
-from aiogram.exceptions import TelegramBadRequest
-from aiogram.filters import Command, StateFilter
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
+from aiogram.filters import Command, StateFilter, Filter
 from aiogram.fsm.context import FSMContext
 from aiogram.types import (
     CallbackQuery,
@@ -33,6 +18,7 @@ from aiogram.types import (
     InlineKeyboardMarkup,
     LinkPreviewOptions,
     Message,
+    User,
 )
 
 import dating_db
@@ -46,6 +32,8 @@ from keyboards import (
     BTN_TOP,
     BTN_BACK,
     BTN_CONFIRM_REDO,
+    BTN_CONFIRM_MEDIA_REDO,
+    BTN_CONFIRM_VIDEO_REDO,
     BTN_CONFIRM_YES,
     BTN_DISLIKE,
     BTN_EDIT_ANKETA,
@@ -57,8 +45,10 @@ from keyboards import (
     BTN_LOOK_MALE,
     BTN_MALE,
     BTN_MATCHES,
+    BTN_INCOMING,
     BTN_MY_ANKETA,
     BTN_NEW_CIRCLE,
+    BTN_NEW_MEDIA,
     BTN_REPORT,
     BTN_SEARCH,
     BTN_SHOW,
@@ -79,6 +69,13 @@ from validators import has_letters, is_letters_only, is_russian_only, validate_t
 
 logger = logging.getLogger(__name__)
 router = Router(name="dating")
+admin_commands = Router(name="dating_admin_commands")
+
+
+class NotCommand(Filter):
+    async def __call__(self, message: Message) -> bool:
+        return not (message.text or "").startswith("/")
+
 
 
 # ==========================================================================
@@ -88,9 +85,10 @@ router = Router(name="dating")
 # Тексты кнопок меню. В ленте они НЕ должны восприниматься как сообщение
 # к лайку — иначе нажатие «Моя анкета» улетит другому пользователю.
 MENU_TEXTS = {
-    BTN_SEARCH, BTN_MY_ANKETA, BTN_MATCHES, BTN_SLEEP, BTN_BACK, BTN_SHOW,
-    BTN_HIDE, BTN_EDIT_ANKETA, BTN_NEW_CIRCLE, BTN_CONFIRM_YES,
-    BTN_CONFIRM_REDO, BTN_SKIP,
+    BTN_SEARCH, BTN_MY_ANKETA, BTN_MATCHES, BTN_INCOMING, BTN_SLEEP, BTN_BACK, BTN_SHOW,
+    "Мои симпатии",
+    BTN_HIDE, BTN_EDIT_ANKETA, BTN_NEW_CIRCLE, BTN_NEW_MEDIA, BTN_CONFIRM_YES,
+    BTN_CONFIRM_REDO, BTN_CONFIRM_VIDEO_REDO, BTN_CONFIRM_MEDIA_REDO, BTN_SKIP,
     # Старые подписи с эмодзи: у кого-то могла остаться прежняя клавиатура
     "🎯 Задания", "Задания", "🛒 Магазин", "Магазин", "⭐ Премиум", "Премиум",
     "1️⃣ Смотреть анкеты", "2️⃣ Моя анкета", "3️⃣ Мои симпатии", "4️⃣ Отдохнуть",
@@ -181,8 +179,8 @@ async def validate_premium_emoji(bot: Bot) -> list[str]:
     return broken
 
 
-async def send_html(bot: Bot, chat_id: int, text: str, **kwargs):
-    """Отправляет HTML-сообщение, переживая неверные премиум-эмодзи.
+async def send_html(bot: Bot, chat_id: int, text: str, *, photo: str | None = None, **kwargs):
+    """Отправляет HTML-сообщение или фото с подписью.
 
     Если Telegram ответил DOCUMENT_INVALID, ID из сообщения помечаются
     нерабочими и письмо уходит повторно с обычными эмодзи. В лог попадают
@@ -190,8 +188,19 @@ async def send_html(bot: Bot, chat_id: int, text: str, **kwargs):
     """
     kwargs.setdefault("parse_mode", "HTML")
 
+    if photo:
+        plain = html.unescape(re.sub(r"<[^>]+>", "", text)).encode("utf-16-le")
+        if len(plain) > 2048:
+            text = plain[:2046].decode("utf-16-le", errors="ignore") + "…"
+            kwargs["parse_mode"] = None
+
+    async def send(content: str) -> Message:
+        if photo:
+            return await bot.send_photo(chat_id, photo, caption=content, **kwargs)
+        return await bot.send_message(chat_id, content, **kwargs)
+
     try:
-        return await bot.send_message(chat_id, text, **kwargs)
+        return await send(text)
     except TelegramBadRequest as e:
         if "DOCUMENT_INVALID" not in str(e) and "EMOJI" not in str(e).upper():
             raise
@@ -205,7 +214,29 @@ async def send_html(bot: Bot, chat_id: int, text: str, **kwargs):
             "Telegram отверг сообщение с премиум-эмодзи %s — отправляю "
             "с обычными. Проверьте эти ID в .env.", ids,
         )
-        return await bot.send_message(chat_id, strip_premium_emoji(text), **kwargs)
+        return await send(strip_premium_emoji(text))
+
+
+async def _send_anketa_description(bot: Bot, chat_id: int, profile: dict, text: str, reply_markup) -> Message:
+    if profile.get("dating_photo_id"):
+        return await send_html(bot, chat_id, text, photo=profile["dating_photo_id"], reply_markup=reply_markup)
+    return await send_html(bot, chat_id, text, reply_markup=reply_markup, link_preview_options=NO_PREVIEW)
+
+
+async def send_anketa_card(
+    bot: Bot, chat_id: int, profile: dict, text: str, reply_markup=None, *, circle_markup=None
+) -> Message:
+    """Отправляет фото с подписью или кружок с описанием под ним."""
+    if profile.get("video_note_id"):
+        await video_notes.send_circle(bot, chat_id, profile["video_note_id"], reply_markup=circle_markup)
+    return await _send_anketa_description(bot, chat_id, profile, text, reply_markup)
+
+
+def is_invalid_profile_media(exc: Exception) -> bool:
+    return isinstance(exc, TelegramBadRequest) and any(token in str(exc).lower() for token in (
+        "wrong file identifier", "wrong remote file identifier", "file_id invalid",
+        "file reference expired", "wrong file type", "type of file mismatch",
+    ))
 
 
 class _CardHeader:
@@ -315,7 +346,11 @@ def format_profile(
         if link:
             name = f'<a href="{link}">{name}</a>'
 
-    lines = [str(header or CARD_HEADER), ""]
+    default_header = (
+        f'{pe(config.icon_video, "🎥")} <b>Фото пользователя</b>'
+        if profile.get("dating_photo_id") else str(CARD_HEADER)
+    )
+    lines = [header or default_header, ""]
 
     # Спойлеров больше нет: имя и описание видны сразу — так карточку
     # читают, не нажимая. Параметр spoiler оставлен для совместимости.
@@ -364,7 +399,7 @@ async def _gate_blocked(message: Message, bot: Bot) -> bool:
 async def require_profile(message: Message, state: FSMContext) -> dict | None:
     """Возвращает анкету пользователя или запускает мастер её создания."""
     profile = await dating_db.get_profile(message.from_user.id)
-    if profile and profile.get("anketa_done") and profile.get("video_note_id"):
+    if profile and profile.get("anketa_done") and dating_db.has_profile_media(profile):
         return profile
 
     await start_anketa_wizard(message, state)
@@ -383,8 +418,7 @@ def wizard_intro() -> str:
     """
     return (
         f"{pe(config.icon_wizard, '📝')} <b>Давай создадим твою анкету</b>\n\n"
-        "Она будет отличаться от обычных: вместо фото другие увидят "
-        "твой <b>кружок</b> — живое круглое видео.\n\n"
+        "В анкету можно добавить <b>фото или кружок</b> — короткое круглое видео.\n\n"
         "Как тебя зовут?"
     )
 
@@ -414,7 +448,7 @@ async def start_anketa_wizard(
 
 ONBOARDING_CTA = (
     "💌 Чтобы смотреть анкеты и ставить реакции, нужна своя анкета.\n"
-    "Это две минуты: имя, возраст и кружок."
+    "Добавь имя, возраст и фото или кружок."
 )
 
 
@@ -433,142 +467,49 @@ def onboarding_kb() -> InlineKeyboardMarkup:
     ])
 
 
-async def send_onboarding_profile(
-    bot: Bot, chat_id: int, user_id: int, gender: str, exclude: set[int]
-) -> int | None:
-    """Показывает одну демо-анкету нужного пола.
-
-    Возвращает id показанной анкеты или None, если показывать нечего.
-    exclude нужен, чтобы вторым не выпал тот же человек, когда анкет
-    одного пола в базе нет и срабатывает запасной вариант.
-    """
-    profile = await dating_db.random_profile_by_gender(user_id, gender)
-
-    if not profile or profile["user_id"] in exclude:
-        # Анкет нужного пола нет — берём любую, лишь бы витрина не пустовала
-        for candidate in await dating_db.random_profiles(user_id, limit=5):
-            if candidate["user_id"] not in exclude:
-                profile = candidate
-                break
-        else:
-            return None
-
+async def _send_onboarding_circle(bot: Bot, chat_id: int, profile: dict) -> bool:
     try:
-        await bot.send_video_note(chat_id, profile["video_note_id"])
-    except Exception as e:
-        logger.debug("Демо-кружок %s не открылся: %s", profile["user_id"], e)
-        return None
-
-    await send_html(
-        bot, chat_id, format_profile(profile), reply_markup=onboarding_kb()
-    )
-    return profile["user_id"]
-
-
-async def send_pinned_profile(bot: Bot, chat_id: int, pin: dict) -> bool:
-    """Показывает закреплённую демо-анкету — данные уже скопированы,
-    users трогать не нужно.
-    """
-    try:
-        await bot.send_video_note(chat_id, pin["video_note_id"])
-    except Exception as e:
-        logger.warning(
-            "Закреплённый кружок (слот %s) не открылся: %s", pin["slot"], e
-        )
+        await send_anketa_card(bot, chat_id, profile, format_profile(profile), onboarding_kb())
+    except TelegramAPIError as exc:
+        logger.warning("Не удалось показать демо-кружок: %s", type(exc).__name__)
         return False
-
-    await send_html(
-        bot, chat_id, format_profile(pin), reply_markup=onboarding_kb()
-    )
     return True
 
 
-async def send_fixed_profile(bot: Bot, chat_id: int, target_id: int) -> int | None:
-    """Показывает конкретную анкету из ONBOARDING_PROFILES.
-
-    Если анкеты нет, она скрыта или забанена — возвращает None, и вызывающий
-    подставит случайную: витрина не должна пустеть из-за одной записи в .env.
-    Для анкет, которые нужно защитить от удаления, используйте закрепление
-    через /pinonboard — оно копирует данные и не зависит от users.
-    """
-    profile = await dating_db.get_profile(target_id)
-
-    if not profile or not profile.get("video_note_id"):
-        logger.warning(
-            "ONBOARDING_PROFILES: анкета %s не найдена или без кружка", target_id
-        )
-        return None
-
-    if profile.get("banned") or not profile.get("is_active"):
-        logger.warning(
-            "ONBOARDING_PROFILES: анкета %s скрыта или забанена", target_id
-        )
-        return None
-
-    try:
-        await bot.send_video_note(chat_id, profile["video_note_id"])
-    except Exception as e:
-        logger.warning("Демо-кружок %s не открылся: %s", target_id, e)
-        return None
-
-    await send_html(
-        bot, chat_id, format_profile(profile), reply_markup=onboarding_kb()
-    )
-    return target_id
-
-
 async def onboarding_flow(bot: Bot, chat_id: int, user_id: int) -> None:
-    """Сценарий знакомства: две анкеты подряд, потом предложение.
-
-    Если в ONBOARDING_PROFILES заданы конкретные user_id — показываем их,
-    иначе случайные: сначала женскую, потом мужскую. Обе приходят сами.
-    Запускается фоном, чтобы приветствие ушло сразу, а не после всех пауз.
-    """
-    shown: set[int] = set()
-    fixed = list(config.onboarding_profiles)
-    pins = {p["slot"]: p for p in await dating_db.get_onboarding_pins()}
-
-    async def show(index: int, gender: str) -> None:
-        """Анкета номер index — приоритет: закреплённая > заданная > случайная."""
-        # Закреплённые не зависят от users, поэтому проверяем первыми
-        pin = pins.get(index)
-        if pin and await send_pinned_profile(bot, chat_id, pin):
-            return
-
-        target = None
-        if index < len(fixed) and fixed[index] not in shown:
-            target = await send_fixed_profile(bot, chat_id, fixed[index])
-
-        if target is None:
-            target = await send_onboarding_profile(
-                bot, chat_id, user_id, gender, shown
-            )
-
-        if target:
-            shown.add(target)
-
+    """Показывает женский и мужской кружки, затем предлагает создать анкету."""
     try:
-        # Пауза, чтобы успели прочитать приветствие
-        await asyncio.sleep(config.onboarding_first_delay)
-        await show(0, "female")
+        pins = await dating_db.get_onboarding_pins()
+        fixed = []
+        for target_id in config.onboarding_profiles:
+            if target_id == user_id:
+                continue
+            profile = await dating_db.get_profile(target_id)
+            if (profile and profile.get("video_note_id") and profile.get("anketa_done")
+                    and profile.get("is_active") and not profile.get("banned")
+                    and profile.get("moderation") == dating_db.MOD_APPROVED):
+                fixed.append(profile)
 
-        # Даём досмотреть первый кружок
-        await asyncio.sleep(config.onboarding_second_delay)
-        await show(1, "male")
+        for gender in ("female", "male"):
+            preferred = [
+                profile for profile in (*pins, *fixed)
+                if profile.get("gender") == gender and profile.get("video_note_id")
+                and profile.get("source_user_id", profile.get("user_id")) != user_id
+            ]
+            for profile in preferred:
+                if await _send_onboarding_circle(bot, chat_id, profile):
+                    break
+            else:
+                for profile in await dating_db.random_onboarding_circles(user_id, gender):
+                    if await _send_onboarding_circle(bot, chat_id, profile):
+                        break
+    except Exception:
+        logger.exception("Не удалось подобрать кружки для знакомства")
 
-        await asyncio.sleep(config.onboarding_cta_delay)
-        await send_onboarding_cta(bot, chat_id, empty=not shown)
-    except Exception as e:
-        logger.warning("Знакомство прервалось: %s", e)
+    await send_onboarding_cta(bot, chat_id)
 
 
-async def send_onboarding_cta(bot: Bot, chat_id: int, empty: bool = False) -> None:
-    """Предложение создать анкету.
-
-    Текст один и тот же независимо от того, нашлось ли что показать в
-    витрине: суть сообщения — предложить завести анкету, а не отчитаться
-    о количестве анкет в базе.
-    """
+async def send_onboarding_cta(bot: Bot, chat_id: int) -> None:
     await bot.send_message(
         chat_id, ONBOARDING_CTA,
         reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
@@ -613,7 +554,7 @@ async def cmd_anketa(message: Message, state: FSMContext) -> None:
 
 # Кнопки меню, по которым можно выйти из мастера. Собственные кнопки мастера
 # («Всё верно», «Заполнить заново», «Пропустить») сюда не входят.
-WIZARD_ESCAPE_TEXTS = MENU_TEXTS - {BTN_CONFIRM_YES, BTN_CONFIRM_REDO, BTN_SKIP}
+WIZARD_ESCAPE_TEXTS = MENU_TEXTS - {BTN_CONFIRM_YES, BTN_CONFIRM_REDO, BTN_CONFIRM_VIDEO_REDO, BTN_CONFIRM_MEDIA_REDO, BTN_SKIP}
 
 
 @router.message(
@@ -628,14 +569,18 @@ async def wizard_escape(message: Message, state: FSMContext, bot: Bot) -> None:
     text = message.text
     await state.clear()
 
-    if text == BTN_SEARCH:
+    if text in (BTN_SEARCH, "1️⃣ Смотреть анкеты"):
         await cmd_search(message, state, bot)
     elif text == BTN_MY_ANKETA:
         await cmd_my_anketa(message, state, bot)
-    elif text == BTN_MATCHES:
+    elif text == BTN_INCOMING:
+        await cmd_incoming(message, state, bot)
+    elif text in (BTN_MATCHES, "Мои симпатии", "3️⃣ Мои симпатии"):
         await cmd_matches(message, state, bot)
-    elif text == BTN_NEW_CIRCLE:
-        await cmd_new_circle(message, state)
+    elif text in (BTN_EDIT_ANKETA, "✏️ Изменить анкету"):
+        await cmd_edit_anketa(message, state)
+    elif text in (BTN_NEW_MEDIA, BTN_NEW_CIRCLE, "🎥 Перезаписать кружок"):
+        await cmd_new_media(message, state)
     elif text in (BTN_HIDE, BTN_SLEEP):
         await cmd_hide(message, state)
     elif text == BTN_SHOW:
@@ -646,7 +591,7 @@ async def wizard_escape(message: Message, state: FSMContext, bot: Bot) -> None:
 
 # ---------- Шаг 1: имя ----------
 
-@router.message(AnketaStates.waiting_name)
+@router.message(AnketaStates.waiting_name, NotCommand())
 async def step_name(message: Message, state: FSMContext) -> None:
     if not message.text:
         await message.answer("Напиши имя текстом 🙂")
@@ -679,7 +624,7 @@ async def step_name(message: Message, state: FSMContext) -> None:
 
 # ---------- Шаг 2: возраст ----------
 
-@router.message(AnketaStates.waiting_age)
+@router.message(AnketaStates.waiting_age, NotCommand())
 async def step_age(message: Message, state: FSMContext) -> None:
     text = (message.text or "").strip()
     if not (text.isdigit() and 16 <= int(text) <= 99):
@@ -700,7 +645,7 @@ async def step_gender(message: Message, state: FSMContext) -> None:
     await message.answer("Кого хочешь найти?", reply_markup=LOOKING_FOR_MENU)
 
 
-@router.message(AnketaStates.waiting_gender)
+@router.message(AnketaStates.waiting_gender, NotCommand())
 async def step_gender_wrong(message: Message) -> None:
     await message.answer("Выбери пол кнопкой ниже 👇", reply_markup=GENDER_MENU)
 
@@ -713,7 +658,7 @@ async def step_looking_for(message: Message, state: FSMContext) -> None:
     await ask_for_bio(message, state)
 
 
-@router.message(AnketaStates.waiting_looking_for)
+@router.message(AnketaStates.waiting_looking_for, NotCommand())
 async def step_looking_for_wrong(message: Message) -> None:
     await message.answer("Выбери вариант кнопкой ниже 👇", reply_markup=LOOKING_FOR_MENU)
 
@@ -739,10 +684,10 @@ async def ask_for_bio(message: Message, state: FSMContext) -> None:
 @router.message(AnketaStates.waiting_bio, F.text.casefold() == "пропустить")
 async def step_bio_skip(message: Message, state: FSMContext) -> None:
     await state.update_data(bio=None)
-    await ask_for_circle(message, state)
+    await ask_for_media(message, state)
 
 
-@router.message(AnketaStates.waiting_bio)
+@router.message(AnketaStates.waiting_bio, NotCommand())
 async def step_bio(message: Message, state: FSMContext) -> None:
     if not message.text:
         await message.answer("Напиши о себе текстом или нажми «Пропустить».")
@@ -766,7 +711,7 @@ async def step_bio(message: Message, state: FSMContext) -> None:
         return
 
     await state.update_data(bio=text)
-    await ask_for_circle(message, state)
+    await ask_for_media(message, state)
 
 
 # ---------- Шаг 6: кружок ----------
@@ -781,39 +726,33 @@ MODERATION_NOTICE = (
 )
 
 
-CIRCLE_PROMPT = (
-    "🎥 <b>Последний шаг — запиши кружок</b>\n\n"
-    "Это и есть «лицо» твоей анкеты: другие увидят не фото, а живое "
-    "круглое видео.\n\n"
-    "Как записать: в поле ввода нажми на иконку микрофона, чтобы она "
-    "переключилась на камеру, и удерживай её.\n\n"
-    "❗️ Принимается <b>только кружок</b> — записанный сейчас или пересланный "
-    "из другого чата. Видео из галереи и файлы бот не примет.\n"
-    "⏱ Длительность — от {min_sec} до {max_sec} секунд.\n"
-    "👤 На кружке должно быть <b>видно твоё лицо</b>. Кружки без лица "
-    "удаляются, а анкета блокируется.\n\n"
-    "<i>Совет: смотри в камеру, улыбнись и скажи пару слов о себе — "
-    "такие анкеты лайкают заметно чаще.</i>"
+MEDIA_PROMPT = (
+    "Пришли <b>одно фото</b> или запиши <b>кружок</b>. В обоих случаях должно быть видно твоё лицо.\n\n"
+    "Чтобы записать кружок, нажми на микрофон у поля ввода, затем зажми значок камеры. "
+    "Длительность — от {min_sec} до {max_sec} секунд."
 )
 
-# Единый ответ на всё, что не является video note
-NOT_A_CIRCLE_TEXT = (
-    "❌ <b>Это не кружок.</b>\n\n"
-    "Бот принимает только круглое видео (video note):\n"
-    "• запиши его прямо сейчас — иконка микрофона справа от поля ввода "
-    "переключается на камеру долгим нажатием;\n"
-    "• либо перешли готовый кружок из другого чата.\n\n"
-    "Видео из галереи, файлы, GIF и фото не подойдут — в ленте они выглядели "
-    "бы как обычный прямоугольный ролик."
+INVALID_MEDIA_TEXT = (
+    "Пришли фото из галереи как изображение или запиши кружок в Telegram. "
+    "Обычные видео, GIF и документы для анкеты не подходят."
 )
 
 
-async def ask_for_circle(message: Message, state: FSMContext) -> None:
-    await state.set_state(AnketaStates.waiting_circle)
+async def _record_circle_source(*args):
+    try:
+        await dating_db.record_circle_source(*args)
+    except Exception:
+        logger.exception("Не удалось сохранить статистику способа создания кружка")
+
+
+def _media_prompt() -> str:
+    return MEDIA_PROMPT.format(min_sec=config.min_circle_seconds, max_sec=config.max_circle_seconds)
+
+
+async def ask_for_media(message: Message, state: FSMContext) -> None:
+    await state.set_state(AnketaStates.waiting_media)
     await message.answer(
-        CIRCLE_PROMPT.format(
-            min_sec=config.min_circle_seconds, max_sec=config.max_circle_seconds
-        ),
+        "Последний шаг — фото или кружок.\n\n" + _media_prompt(),
         reply_markup=RECORD_MENU,
         parse_mode="HTML",
     )
@@ -895,65 +834,39 @@ NO_FACE_TEXT = (
 NSFW_BAN_TEXT = "Кружок содержит откровенный контент, запрещённое правилами"
 
 
-async def circle_content_ok(message: Message, bot: Bot) -> bool:
-    """Проверяет кружок на лицо и на откровенный контент.
-
-    True — можно принимать. Обе проверки идут под одним статусным
-    сообщением, чтобы не показывать два «проверяю» подряд.
-
-    Разное поведение при провале:
-      * нет лица       → отказ, без бана. Ошибка детектора или случайность
-                          обходится человеку слишком дорого для автобана.
-      * явная нагота    → отказ И бан. Здесь порог модели должен быть
-                          настроен строго — см. NSFW_CHECK_THRESHOLD.
-      * проверить нельзя (нет пакетов, сбой) → кружок принимается: лучше
-        пропустить сомнительный, чем закрыть всем создание анкеты.
-    """
+async def media_content_ok(message: Message, bot: Bot, file_id: str, *, photo: bool = False) -> bool:
+    """Проверяет медиа анкеты на лицо и явный запрещённый контент."""
     need_face = config.face_check_enabled and video_notes.face_check_available()
     need_nsfw = config.nsfw_check_enabled and nsfw_check.nsfw_check_available()
 
     if not need_face and not need_nsfw:
         return True
 
-    status = await message.answer("🔍 Проверяю кружок, пара секунд...")
-    file_id = message.video_note.file_id
-
+    kind = "фото" if photo else "кружок"
+    status = await message.answer(f"🔍 Проверяю {kind}…")
     try:
-        if need_nsfw:
-            explicit = await nsfw_check.has_explicit_content(bot, file_id)
-            if explicit:
-                try:
-                    await status.delete()
-                except Exception:
-                    pass
+        if need_nsfw and await nsfw_check.has_explicit_content(bot, file_id, photo=photo):
+            user_id = message.from_user.id
+            reason = "Фото содержит откровенный контент, запрещённый правилами" if photo else NSFW_BAN_TEXT
+            await db.set_banned(user_id, True)
+            await dating_db.set_ban_reason(user_id, reason)
+            await dating_db.set_active(user_id, False)
+            logger.warning("Автобан за NSFW: пользователь %s, %s", user_id, kind)
 
-                user_id = message.from_user.id
-                await db.set_banned(user_id, True)
-                await dating_db.set_ban_reason(user_id, NSFW_BAN_TEXT)
-                await dating_db.set_active(user_id, False)
-                logger.warning(
-                    "Автобан за NSFW: пользователь %s, кружок %s",
-                    user_id, file_id[:16],
-                )
+            from handlers.premium import ban_notice_kb, ban_notice_text
 
-                from handlers.premium import ban_notice_kb, ban_notice_text
+            await message.answer(
+                ban_notice_text(reason), reply_markup=ban_notice_kb(), parse_mode="HTML",
+            )
+            return False
 
-                await message.answer(
-                    ban_notice_text(NSFW_BAN_TEXT),
-                    reply_markup=ban_notice_kb(),
-                    parse_mode="HTML",
-                )
-                return False
-
-        if need_face:
-            result = await video_notes.has_face(bot, file_id)
-            if result is False:
-                try:
-                    await status.delete()
-                except Exception:
-                    pass
-                await message.answer(NO_FACE_TEXT, parse_mode="HTML")
-                return False
+        if need_face and await video_notes.has_face(bot, file_id, photo=photo) is False:
+            await message.answer(
+                "🙈 На фото не видно лица. Пришли другое фото, где хорошо видно твоё лицо."
+                if photo else NO_FACE_TEXT,
+                parse_mode="HTML",
+            )
+            return False
     finally:
         try:
             await status.delete()
@@ -963,39 +876,64 @@ async def circle_content_ok(message: Message, bot: Bot) -> bool:
     return True
 
 
-@router.message(AnketaStates.waiting_circle, F.video_note)
+@router.message(AnketaStates.waiting_media, F.video_note)
 async def step_circle(message: Message, state: FSMContext, bot: Bot) -> None:
     """Пользователь прислал настоящий кружок — то, что нужно."""
+    data = await state.get_data()
+    await _record_circle_source(message.from_user.id, "native", "registration", "attempt", data.get("gender"))
     error = check_circle_duration(message)
     if error:
         await message.answer(error, parse_mode="HTML")
         return
 
-    if not await circle_content_ok(message, bot):
+    if not await media_content_ok(message, bot, message.video_note.file_id):
         return
 
     await state.update_data(
         video_note_id=message.video_note.file_id,
+        dating_photo_id=None,
         circle_duration=circle_duration(message),
+        circle_source="native",
     )
     await show_preview(message, state)
 
 
-@router.message(AnketaStates.waiting_circle, F.video)
-async def step_circle_from_video(message: Message) -> None:
-    """Обычное видео не принимаем — только настоящий кружок.
-
-    Файл из галереи Telegram отдаёт прямоугольным плеером, и в ленте такая
-    «анкета» смотрелась бы как обычное видео с полями. Поэтому загрузка видео
-    запрещена: подходит только video note — записанный только что или
-    пересланный из другого чата.
-    """
-    await message.answer(NOT_A_CIRCLE_TEXT, parse_mode="HTML")
+async def _save_photo_draft(message: Message, state: FSMContext, bot: Bot) -> bool:
+    file_id = message.photo[-1].file_id
+    if not await media_content_ok(message, bot, file_id, photo=True):
+        return False
+    await state.update_data(
+        dating_photo_id=file_id, video_note_id=None, circle_duration=None, circle_source=None,
+    )
+    return True
 
 
-@router.message(AnketaStates.waiting_circle)
+def _valid_profile_draft(data: dict) -> bool:
+    if data.get("dating_photo_id"):
+        return not data.get("video_note_id")
+    return bool(
+        data.get("video_note_id") and data.get("circle_source") == "native"
+        and config.min_circle_seconds <= int(data.get("circle_duration") or 0) <= config.max_circle_seconds
+    )
+
+
+async def _publish_legacy_circle(user_id: int, file_id: str, flow: str, gender: str | None) -> None:
+    await _record_circle_source(user_id, "native", flow, "confirmed", gender)
+    try:
+        await db.add_kruzhok(user_id, file_id)
+    except Exception:
+        logger.exception("Не удалось добавить кружок в старую ленту")
+
+
+@router.message(AnketaStates.waiting_media, F.photo)
+async def step_photo(message: Message, state: FSMContext, bot: Bot) -> None:
+    if await _save_photo_draft(message, state, bot):
+        await show_preview(message, state)
+
+
+@router.message(AnketaStates.waiting_media, NotCommand())
 async def step_circle_wrong(message: Message) -> None:
-    await message.answer(NOT_A_CIRCLE_TEXT, parse_mode="HTML")
+    await message.answer(INVALID_MEDIA_TEXT, parse_mode="HTML")
 
 
 # ---------- Шаг 7: предпросмотр и подтверждение ----------
@@ -1006,15 +944,14 @@ async def show_preview(message: Message, state: FSMContext) -> None:
 
     await message.answer("Вот так твою анкету увидят другие 👇")
 
-    # Кружок отправляем именно как video note — он остаётся круглым
-    await video_notes.send_circle(message.bot, message.chat.id, data["video_note_id"])
-
-    await message.answer(
-        format_profile(data),
-        reply_markup=CONFIRM_MENU,
-        parse_mode="HTML",
-    )
+    await send_anketa_card(message.bot, message.chat.id, data, format_profile(data), CONFIRM_MENU)
     await state.set_state(AnketaStates.waiting_confirm)
+
+
+@router.message(AnketaStates.waiting_confirm, F.text.in_({BTN_CONFIRM_MEDIA_REDO, BTN_CONFIRM_VIDEO_REDO}))
+async def preview_media_redo(message: Message, state: FSMContext) -> None:
+    await state.update_data(dating_photo_id=None, video_note_id=None, circle_duration=None, circle_source=None)
+    await ask_for_media(message, state)
 
 
 @router.message(AnketaStates.waiting_confirm, F.text == BTN_CONFIRM_REDO)
@@ -1027,28 +964,11 @@ async def preview_confirm(message: Message, state: FSMContext) -> None:
     data = await state.get_data()
     user_id = message.from_user.id
 
-    # Вторая проверка перед сохранением: страховка на случай, если кружок
-    # попал в состояние в обход шага записи (старое состояние, гонка апдейтов)
-    duration = int(data.get("circle_duration") or 0)
-    if duration and not (
-        config.min_circle_seconds <= duration <= config.max_circle_seconds
-    ):
-        logger.warning(
-            "Анкета %s не сохранена: длительность кружка %s сек вне диапазона",
-            user_id, duration,
-        )
-        await state.set_state(AnketaStates.waiting_circle)
-        await message.answer(
-            f"⏱ Кружок на {duration} сек не подходит — нужно от "
-            f"{config.min_circle_seconds} до {config.max_circle_seconds} секунд.\n\n"
-            "Запиши, пожалуйста, заново.",
-            reply_markup=RECORD_MENU,
-        )
+    if not _valid_profile_draft(data):
+        await ask_for_media(message, state)
         return
 
-    # Если анкета уже была — новый кружок обнуляет накопленные реакции.
-    # Проверяем ДО перезаписи: после save_profile старых данных не найти.
-    had_profile_before = await dating_db.has_profile(user_id)
+    # Существующие лайки, мэтчи и бусты сохраняются при обновлении.
 
     await db.get_or_create_user(user_id, message.from_user.username)
     await dating_db.save_profile(
@@ -1058,25 +978,14 @@ async def preview_confirm(message: Message, state: FSMContext) -> None:
         gender=data["gender"],
         looking_for=data.get("looking_for", "any"),
         bio=data.get("bio"),
-        video_note_id=data["video_note_id"],
+        video_note_id=data.get("video_note_id"),
+        dating_photo_id=data.get("dating_photo_id"),
     )
 
-    reset_stats = None
-    if had_profile_before:
-        reset_stats = await dating_db.reset_reactions(user_id)
-
-    # Кружок анкеты дублируем в старую ленту кружков — чтобы прежний раздел
-    # «Смотреть кружки» тоже работал и не остался пустым.
-    try:
-        await db.add_kruzhok(user_id, data["video_note_id"])
-    except Exception as e:
-        logger.debug("Не удалось продублировать кружок в ленту: %s", e)
-
-    await db.complete_task(user_id, "upload_kruzhok", 0)
+    if data.get("video_note_id"):
+        await _publish_legacy_circle(user_id, data["video_note_id"], "registration", data.get("gender"))
+        await db.complete_task(user_id, "upload_kruzhok", 0)
     await state.clear()
-
-    if reset_stats and (reset_stats["likes"] or reset_stats["matches"]):
-        await message.answer(RESET_REACTIONS_NOTICE, parse_mode="HTML")
 
     if config.moderation_enabled:
         await message.answer(MODERATION_NOTICE, reply_markup=MAIN_MENU, parse_mode="HTML")
@@ -1096,15 +1005,13 @@ async def preview_confirm(message: Message, state: FSMContext) -> None:
     else:
         await message.answer(
             "✅ <b>Анкета готова!</b>\n\n"
-            "Теперь можно смотреть анкеты других — и они увидят твой кружок.\n\n"
-            "<i>Напоминаем: на кружке должно быть видно лицо. Кружки без лица "
-            "удаляются, а анкета блокируется.</i>",
+            "Теперь ты можешь смотреть другие анкеты, а твоя появится в ленте.",
             reply_markup=MAIN_MENU,
             parse_mode="HTML",
         )
 
 
-@router.message(AnketaStates.waiting_confirm)
+@router.message(AnketaStates.waiting_confirm, NotCommand())
 async def preview_wrong(message: Message) -> None:
     await message.answer("Выбери кнопкой ниже 👇", reply_markup=CONFIRM_MENU)
 
@@ -1135,13 +1042,13 @@ def _icon_btn(
     Если ID эмодзи задан в .env — показываем только иконку (и подпись, если
     она нужна по смыслу). Если ID нет — обычный эмодзи, интерфейс не поедет.
     """
-    if emoji_id and _hide_button_labels:
+    if emoji_id and _hide_button_labels and str(emoji_id) not in BROKEN_EMOJI:
         text = label or ZERO_WIDTH
     else:
         text = f"{fallback} {label}".strip() if label else fallback
 
     btn = InlineKeyboardButton(text=text, callback_data=callback_data)
-    if emoji_id:
+    if emoji_id and _hide_button_labels and str(emoji_id) not in BROKEN_EMOJI:
         btn.icon_custom_emoji_id = emoji_id
     if style:
         btn.style = style
@@ -1195,7 +1102,7 @@ def _card_kb(
 def _feed_kb(
     target_id: int, mode: str = "feed", expanded: bool = False
 ) -> InlineKeyboardMarkup:
-    """Кнопки под кружком в ленте.
+    """Кнопки под анкетой в ленте.
 
     target_id зашит в callback_data, поэтому кнопка всегда относится к своей
     карточке — даже если пользователь пролистал чат назад.
@@ -1212,15 +1119,6 @@ def _feed_kb(
     )
 
 
-async def _disable_broken_circle(user_id: int) -> None:
-    """Снимает анкету с показа: без рабочего кружка она бесполезна."""
-    try:
-        await dating_db.update_field(user_id, "video_note_id", None)
-        await dating_db.set_active(user_id, False)
-    except Exception as e:
-        logger.debug("Не удалось снять анкету %s с показа: %s", user_id, e)
-
-
 async def send_profile_card(
     bot: Bot,
     chat_id: int,
@@ -1230,66 +1128,36 @@ async def send_profile_card(
     header: str | None = None,
     viewer_id: int | None = None,
 ) -> bool:
-    """Показывает анкету: сначала текст, затем кружок с кнопками под ним.
-
-    Порядок именно такой, потому что video note не поддерживает подпись:
-    имя, возраст и описание уходят отдельным сообщением выше, а кнопки
-    цепляются прямо к кружку.
-
-    Возвращает False, если кружок оказался битым (анкета пропускается).
-    """
-    # Премиум-зритель получает имя ссылкой: можно написать сразу,
-    # не дожидаясь взаимной симпатии
+    """Показывает анкету и сохраняет ID сообщения с кнопками."""
     viewer_premium = bool(viewer_id) and await economy.is_premium(viewer_id)
-
-    await bot.send_message(
-        chat_id,
-        format_profile(
-            profile, header=header, spoiler=True, with_link=viewer_premium
-        ),
-        parse_mode="HTML",
-        link_preview_options=NO_PREVIEW,
-    )
+    text = format_profile(profile, header=header, with_link=viewer_premium)
 
     global _hide_button_labels
-
+    circle = None
     try:
-        await bot.send_video_note(
-            chat_id,
-            profile["video_note_id"],
-            reply_markup=_feed_kb(profile["user_id"], mode),
-        )
-    except Exception as e:
-        error = str(e).lower()
+        if profile.get("video_note_id"):
+            circle = await video_notes.send_circle(bot, chat_id, profile["video_note_id"])
 
-        # Отдельный случай: Telegram не принял невидимую подпись кнопки.
-        # Это не проблема кружка — переключаемся на обычные эмодзи и
-        # пробуем ещё раз, иначе рабочая анкета была бы помечена битой.
-        if _hide_button_labels and ("button" in error or "text" in error):
-            logger.warning(
-                "Telegram не принял скрытые подписи кнопок (%s) — "
-                "возвращаю обычные эмодзи", e
-            )
+        try:
+            card = await _send_anketa_description(bot, chat_id, profile, text, _feed_kb(profile["user_id"], mode))
+        except TelegramBadRequest as exc:
+            error = str(exc).lower()
+            if not _hide_button_labels or not any(
+                token in error for token in ("button", "document_invalid", "emoji", "text")
+            ):
+                raise
             _hide_button_labels = False
+            card = await _send_anketa_description(bot, chat_id, profile, text, _feed_kb(profile["user_id"], mode))
+    except Exception as exc:
+        if circle is not None:
             try:
-                await bot.send_video_note(
-                    chat_id,
-                    profile["video_note_id"],
-                    reply_markup=_feed_kb(profile["user_id"], mode),
-                )
-            except Exception as retry_error:
-                logger.warning(
-                    "Битый кружок у пользователя %s: %s",
-                    profile.get("user_id"), retry_error,
-                )
-                await _disable_broken_circle(profile["user_id"])
-                return False
-        else:
-            logger.warning(
-                "Битый кружок у пользователя %s: %s", profile.get("user_id"), e
-            )
-            await _disable_broken_circle(profile["user_id"])
+                await circle.delete()
+            except Exception:
+                pass
+        if is_invalid_profile_media(exc):
+            logger.warning("Некорректный file_id анкеты %s", profile.get("user_id"))
             return False
+        raise
 
     # Показ засчитываем только после реальной отправки — битые анкеты
     # не должны съедать дневной лимит.
@@ -1299,7 +1167,7 @@ async def send_profile_card(
     # Состояние нужно, пока карточка на экране: набранный текст уходит
     # адресату вместе с лайком.
     await state.set_state(BrowseStates.viewing)
-    await state.update_data(target_id=profile["user_id"], mode=mode)
+    await state.update_data(target_id=profile["user_id"], mode=mode, card_message_id=card.message_id)
     return True
 
 
@@ -1348,72 +1216,57 @@ async def _limit_reached(
 
 
 async def show_next_profile(
-    bot: Bot, chat_id: int, user_id: int, state: FSMContext
+    bot: Bot, chat_id: int, user_id: int, state: FSMContext,
+    mode: str | None = None,
 ) -> None:
-    """Показывает следующую анкету: сначала входящие лайки, потом общая лента."""
+    """Показывает следующую анкету только из выбранного раздела."""
+    mode = mode or (await state.get_data()).get("mode", "feed")
+    await state.update_data(card_message_id=None, target_id=None, mode=mode)
     await dating_db.touch(user_id)
 
-    if await _limit_reached(bot, chat_id, user_id, state):
+    # Дневной лимит применяется только к новым анкетам.
+    if mode == "feed" and await _limit_reached(bot, chat_id, user_id, state):
         return
 
-    # 1) Кто-то уже лайкнул — сначала показываем его (как в Дайвинчике).
-    # Анкеты, которые пользователь уже оценивал, пропускаем молча: показывать
-    # «тебя лайкнули» по анкете, где решение уже принято, бессмысленно.
-    for _ in range(20):
-        pending = await dating_db.get_pending_like(user_id)
-        if not pending:
-            break
-
-        author_id = pending["user_id"]
-
-        if await dating_db.was_seen(user_id, author_id):
-            await dating_db.mark_like_seen(author_id, user_id)
-            continue
-
-        header = (
-            f"{pe(config.icon_like_header, '❤️')} "
-            f"<b>Твоя анкета кому-то понравилась!</b>"
-        )
-
-        if pending.get("message"):
-            # Тот же премиум-эмодзи, что на кнопке «написать» под анкетой
-            header += (
-                f"\n\n{pe(config.icon_message, '💬')} "
-                f"<b>Сообщение от пользователя:</b>\n"
-                f"<i>{esc(pending['message'])}</i>"
-            )
-
-        if await send_profile_card(
-            bot, chat_id, pending, state, mode="incoming",
-            header=header, viewer_id=user_id,
-        ):
-            return
-
-        # Кружок битый — лайк всё равно снимаем, иначе он застрянет в очереди
-        await dating_db.mark_like_seen(author_id, user_id)
-
-    # 2) Обычная лента — до 5 попыток, если попадаются битые кружки
+    excluded = []
     for _ in range(5):
-        candidate = await dating_db.next_candidate(user_id)
-        if candidate is None:
-            break
+        header = None
+        if mode == "incoming":
+            candidate = await dating_db.get_pending_like(user_id, tuple(excluded))
+            if not candidate:
+                break
+            header = (
+                f"{pe(config.icon_like_header, '❤️')} "
+                f"<b>Твоя анкета кому-то понравилась!</b>"
+            )
+            if candidate.get("message"):
+                header += (
+                    f"\n\n{pe(config.icon_message, '💬')} "
+                    f"<b>Сообщение от пользователя:</b>\n"
+                    f"<i>{esc(candidate['message'])}</i>"
+                )
+        else:
+            candidate = await dating_db.next_candidate(user_id, tuple(excluded))
+            if not candidate:
+                break
         if await send_profile_card(
-            bot, chat_id, candidate, state, mode="feed", viewer_id=user_id
+            bot, chat_id, candidate, state, mode=mode, header=header, viewer_id=user_id
         ):
             return
-        await dating_db.mark_seen(user_id, candidate["user_id"], "skip")
+        excluded.append(candidate["user_id"])
 
-    # 3) Анкеты закончились.
-    # Кнопки «показать заново» намеренно нет: она возвращала бы анкеты,
-    # по которым решение уже принято, и человек оценивал бы их повторно.
     await state.clear()
-    await bot.send_message(
-        chat_id,
-        f"{pe(config.icon_empty_feed, '🙈')} <b>Анкеты закончились.</b>\n\n"
-        "Загляни позже — каждый день появляются новые. А пока позови друзей: "
-        "кнопка «Пригласить» в твоей анкете.",
-        parse_mode="HTML",
-    )
+    if excluded:
+        await bot.send_message(chat_id, "Некоторые анкеты временно недоступны. Попробуй позже.", reply_markup=MAIN_MENU)
+        return
+
+    if mode == "incoming":
+        text = (f"{pe(config.icon_liked_you, '💌')} <b>Новых оценок нет.</b>\n\n"
+                "Когда кому-то понравится твоя анкета, здесь появится его анкета.")
+    else:
+        text = (f"{pe(config.icon_empty_feed, '🙈')} <b>Новые анкеты закончились.</b>\n\n"
+                "Загляни позже. Входящие лайки ждут в разделе «Меня оценили».")
+    await bot.send_message(chat_id, text, parse_mode="HTML", reply_markup=MAIN_MENU)
     # Отдельное «Главное меню:» здесь не нужно: клавиатура меню и так
     # висит внизу, а лишнее сообщение только засоряет чат.
 
@@ -1430,10 +1283,11 @@ async def cmd_search(message: Message, state: FSMContext, bot: Bot) -> None:
         await dating_db.set_active(message.from_user.id, True)
         await message.answer("👀 Твоя анкета снова видна другим.")
 
+    await state.clear()
     if await _gate_blocked(message, bot):
         return
 
-    await show_next_profile(bot, message.chat.id, message.from_user.id, state)
+    await show_next_profile(bot, message.chat.id, message.from_user.id, state, mode="feed")
 
 
 # ---------- Действия в ленте ----------
@@ -1508,7 +1362,7 @@ def teaser_kb(target: str) -> InlineKeyboardMarkup:
 
 @router.callback_query(F.data.startswith("go:"))
 async def cb_go(callback: CallbackQuery, state: FSMContext, bot: Bot) -> None:
-    """Кнопка «Глянуть»: ведёт в ленту или в «Мои симпатии»."""
+    """Кнопка «Глянуть»: ведёт в ленту или в «Взаимные симпатии»."""
     target = callback.data.split(":", 1)[1]
     await callback.answer()
 
@@ -1526,7 +1380,8 @@ async def cb_go(callback: CallbackQuery, state: FSMContext, bot: Bot) -> None:
         await render_matches(bot, chat_id, user_id)
         return
 
-    await show_next_profile(bot, chat_id, user_id, state)
+    await state.clear()
+    await show_next_profile(bot, chat_id, user_id, state, mode="feed")
 
 
 async def teaser_tick(bot: Bot) -> int:
@@ -1589,12 +1444,12 @@ async def _send_match(bot: Bot, viewer: dict, target: dict) -> None:
 
     Кружок и контакт здесь НЕ отправляем: в ленте это сбивает — человек
     смотрит анкеты, а ему прилетает чужой кружок и ссылка. Контакт лежит
-    в разделе «Мои симпатии», туда и ведём кнопкой.
+    в разделе «Взаимные симпатии», туда и ведём кнопкой.
     """
     keyboard = InlineKeyboardMarkup(
         inline_keyboard=[[
             InlineKeyboardButton(
-                text="🤝 Мои симпатии", callback_data="open_matches"
+                text="🤝 Взаимные симпатии", callback_data="open_matches"
             )
         ]]
     )
@@ -1606,7 +1461,7 @@ async def _send_match(bot: Bot, viewer: dict, target: dict) -> None:
                 f"{pe(config.icon_match_header, '🎉')} "
                 f"<b>Взаимная симпатия!</b>\n\n"
                 "Вы понравились друг другу. Контакт — в разделе "
-                "«Мои симпатии».",
+                "«Взаимные симпатии».",
                 reply_markup=keyboard,
                 parse_mode="HTML",
             )
@@ -1632,11 +1487,14 @@ async def _show_previous(
     target_id = history.pop()
     await state.update_data(history=history)
 
-    await dating_db.undo_decision(user_id, target_id)
-
     profile = await dating_db.get_profile(target_id)
-    if not profile or not profile.get("video_note_id"):
+    if (not dating_db.has_profile_media(profile) or profile.get("banned")
+            or not profile.get("is_active") or not profile.get("anketa_done")
+            or profile.get("moderation") != "approved"):
         await bot.send_message(chat_id, "Эта анкета больше недоступна.")
+        return
+    if not await dating_db.undo_decision(user_id, target_id, data.get("mode", "feed")):
+        await bot.send_message(chat_id, "Эта анкета уже в другом разделе или стала взаимной симпатией.")
         return
 
     header = "⬅️ <b>Предыдущая анкета</b>"
@@ -1649,13 +1507,13 @@ async def _show_previous(
         )
 
     await send_profile_card(
-        bot, chat_id, profile, state, mode="feed", header=header,
+        bot, chat_id, profile, state, mode=data.get("mode", "feed"), header=header,
     )
 
 
 LIKE_HINT = (
-    "❤️ Вы поставили лайк данному кружку.\n\n"
-    "Если автор кружка поставит лайк вам — появится симпатия, "
+    "❤️ Ты поставил лайк анкете.\n\n"
+    "Если автор анкеты тоже поставит лайк — появится симпатия, "
     "и вы увидите контакты друг друга."
 )
 
@@ -1700,7 +1558,7 @@ async def _do_like(
         if given <= config.like_hint_times:
             await bot.send_message(chat_id, LIKE_HINT)
 
-    await show_next_profile(bot, chat_id, user_id, state)
+    await show_next_profile(bot, chat_id, user_id, state, mode=mode)
 
 
 async def _do_skip(
@@ -1712,7 +1570,7 @@ async def _do_skip(
         await dating_db.mark_like_seen(target_id, user_id)
 
     await _push_history(state, target_id)
-    await show_next_profile(bot, chat_id, user_id, state)
+    await show_next_profile(bot, chat_id, user_id, state, mode=mode)
 
 
 async def _do_sleep(bot: Bot, chat_id: int, state: FSMContext) -> None:
@@ -1746,6 +1604,13 @@ async def cb_feed_action(callback: CallbackQuery, state: FSMContext, bot: Bot) -
     mode = "incoming" if flag == "i" else "feed"
     user_id = callback.from_user.id
     chat_id = callback.message.chat.id
+
+    current = await state.get_data()
+    if (await state.get_state() != BrowseStates.viewing.state or
+            current.get("target_id") != target_id or
+            current.get("card_message_id") != callback.message.message_id):
+        await callback.answer("Анкета уже не активна. Открой ленту заново.")
+        return
 
     # «⋯» и «✖️» только раскрывают/сворачивают кнопки — карточка остаётся
     if action in ("more", "less"):
@@ -1814,7 +1679,7 @@ async def cb_feed_action(callback: CallbackQuery, state: FSMContext, bot: Bot) -
         previous = await dating_db.was_seen(user_id, target_id)
         if previous in ("like", "dislike", "report"):
             # Если это был входящий лайк, снимаем его: решение по анкете
-            # уже принято, и висеть в «Мои симпатии» ему незачем
+            # уже принято, и висеть во входящих ему незачем
             if mode == "incoming":
                 await dating_db.mark_like_seen(target_id, user_id)
 
@@ -1831,27 +1696,28 @@ async def cb_feed_action(callback: CallbackQuery, state: FSMContext, bot: Bot) -
                 pass
             return
 
-    # Действие закрывает карточку — убираем кнопки, чтобы не нажали дважды
+    # Подтверждаем нажатие до сетевого запроса редактирования.
     try:
-        await callback.message.edit_reply_markup(reply_markup=None)
-    except Exception:
-        pass
-
-    if action == "like":
-        # Без текста: всплывающая подсказка «❤️» на каждый лайк раздражает
         await callback.answer()
-        await _do_like(bot, chat_id, user_id, target_id, mode, state)
+    except TelegramBadRequest as exc:
+        if "query is too old" not in str(exc).lower() and "query id is invalid" not in str(exc).lower():
+            raise
+    async def clear_old_markup():
+        try:
+            await callback.message.edit_reply_markup(reply_markup=None)
+        except Exception:
+            pass
 
-    elif action == "skip":
-        await callback.answer()
-        await _do_skip(bot, chat_id, user_id, target_id, mode, state)
-
-    elif action == "sleep":  # старые сообщения с кнопкой «Отдохнуть»
-        await callback.answer()
-        await _do_sleep(bot, chat_id, state)
-
-    else:
-        await callback.answer()
+    cleanup = asyncio.create_task(clear_old_markup())
+    try:
+        if action == "like":
+            await _do_like(bot, chat_id, user_id, target_id, mode, state)
+        elif action == "skip":
+            await _do_skip(bot, chat_id, user_id, target_id, mode, state)
+        elif action == "sleep":
+            await _do_sleep(bot, chat_id, state)
+    finally:
+        await cleanup
 
 
 # ---------- Те же действия с обычной клавиатуры (запасной путь) ----------
@@ -1966,7 +1832,9 @@ async def cb_report(callback: CallbackQuery, state: FSMContext, bot: Bot) -> Non
         except Exception:
             pass
 
-    await show_next_profile(bot, callback.message.chat.id, user_id, state)
+    current = await state.get_data()
+    if current.get("target_id") == target_id and current.get("mode") == mode:
+        await show_next_profile(bot, callback.message.chat.id, user_id, state, mode=mode)
 
 
 # ---------- Свободный текст в ленте = лайк с сообщением ----------
@@ -2021,6 +1889,15 @@ async def browse_message_like(message: Message, state: FSMContext, bot: Bot) -> 
 # ВХОДЯЩИЕ ЛАЙКИ
 # ==========================================================================
 
+@router.message(F.text == BTN_INCOMING)
+@router.message(Command("likes"))
+async def cmd_incoming(message: Message, state: FSMContext, bot: Bot) -> None:
+    if not await require_profile(message, state):
+        return
+    await state.clear()
+    await show_next_profile(bot, message.chat.id, message.from_user.id, state, mode="incoming")
+
+
 @router.callback_query(F.data == "show_likes")
 async def cb_show_likes(callback: CallbackQuery, state: FSMContext, bot: Bot) -> None:
     await callback.answer()
@@ -2036,8 +1913,9 @@ async def cb_show_likes(callback: CallbackQuery, state: FSMContext, bot: Bot) ->
         )
         return
 
+    await state.clear()
     await show_next_profile(
-        bot, callback.message.chat.id, callback.from_user.id, state
+        bot, callback.message.chat.id, callback.from_user.id, state, mode="incoming"
     )
 
 
@@ -2045,14 +1923,12 @@ async def cb_show_likes(callback: CallbackQuery, state: FSMContext, bot: Bot) ->
 # МОЯ АНКЕТА
 # ==========================================================================
 
-async def _anketa_kb(user_id: int) -> InlineKeyboardMarkup:
+async def _anketa_kb(profile: dict) -> InlineKeyboardMarkup:
     """Кнопки под анкетой.
 
-    Сюда переехало всё служебное: премиум с остатком срока, приглашение
-    вместо голой ссылки, буст и справка. Иконка в кнопке работает акцентом,
-    поэтому эмодзи оставлены только здесь, а из текста карточки убраны.
+    Для фото сюда также входят редактирование, видимость и возврат в меню.
     """
-    until = await economy.get_premium_until(user_id)
+    until = await economy.get_premium_until(profile["user_id"])
     now = int(time.time())
 
     if until > now:
@@ -2078,31 +1954,30 @@ async def _anketa_kb(user_id: int) -> InlineKeyboardMarkup:
     if config.icon_boost:
         boost.icon_custom_emoji_id = config.icon_boost
 
-    faq = InlineKeyboardButton(text="FAQ", callback_data="info:faq")
-    if config.icon_faq:
-        faq.icon_custom_emoji_id = config.icon_faq
-
-    rules = InlineKeyboardButton(text="Правила", callback_data="info:rules")
-    if config.icon_rules:
-        rules.icon_custom_emoji_id = config.icon_rules
-
-    # Премиум — во всю ширину по центру: это главное действие экрана
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [boost, invite],
-        [premium],
-        [faq, rules],
-    ])
+    rows = [[boost, invite], [premium]]
+    if profile.get("dating_photo_id"):
+        is_active = profile.get("is_active")
+        rows += [
+            [
+                InlineKeyboardButton(text=BTN_EDIT_ANKETA, callback_data="anketa:edit"),
+                InlineKeyboardButton(
+                    text=BTN_HIDE if is_active else "Показать анкету",
+                    callback_data="anketa:hide" if is_active else "anketa:show",
+                ),
+            ],
+            [InlineKeyboardButton(text=BTN_BACK, callback_data="dating_menu")],
+        ]
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 FAQ_TEXT = (
     "<b>FAQ</b>\n\n"
     "<b>Что за кружок?</b>\n"
-    "Это круглое видео вместо фото. Другие видят живое лицо, а не картинку — "
-    "поэтому анкеты с кружком лайкают заметно чаще.\n\n"
+    "Это короткое круглое видео. В анкету можно добавить кружок или фото.\n\n"
     "<b>Как записать?</b>\n"
     "Иконка микрофона справа от поля ввода переключается на камеру долгим "
-    "нажатием. Держи от {min_sec} до {max_sec} секунд. Главное — чтобы было "
-    "видно лицо: кружки без лица удаляются, а анкета блокируется.\n\n"
+    "нажатием. Держи от {min_sec} до {max_sec} секунд. Убедись, что в кадре "
+    "видно твоё лицо.\n\n"
     "<b>Что такое симпатия?</b>\n"
     "Если вы лайкнули друг друга, бот пришлёт контакты обоим.\n\n"
     "<b>Можно написать первым?</b>\n"
@@ -2117,7 +1992,7 @@ FAQ_TEXT = (
     "Место в таблице — по числу лайков за текущую неделю. В воскресенье "
     "трое первых получают премиум: {first}, {second} и {third} дн., "
     "и счёт начинается заново. Попадают все автоматически — достаточно "
-    "иметь анкету с кружком.\n\n"
+    "иметь заполненную анкету.\n\n"
     "<b>Что даёт буст?</b>\n"
     "На {boost} минут анкета поднимается в начало ленты — её видят первой. "
     "Если после тебя буст включит кто-то ещё, он встанет выше, а ты "
@@ -2126,9 +2001,7 @@ FAQ_TEXT = (
 
 RULES_TEXT = (
     "<b>Правила</b>\n\n"
-    "1. На кружке должно быть <b>видно твоё лицо</b>. Кружки без лица — "
-    "руки, стены, потолок, чужие видео и картинки — удаляются, "
-    "а анкета блокируется.\n"
+    "1. На фото или кружке должно быть <b>видно твоё лицо</b>. Используй свои фото и видео.\n"
     "2. Никакого содержимого 18+, насилия и оскорблений.\n"
     "3. Реклама, спам и ссылки на сторонние ресурсы запрещены.\n"
     "4. Только с 16 лет.\n"
@@ -2141,7 +2014,7 @@ RULES_TEXT = (
 
 # Текст, который подставляется в пересылаемое приглашение
 INVITE_PITCH = (
-    "Тут знакомятся по кружкам, а не по фото — заходи, залипнешь"
+    "Тут знакомятся по фото и кружкам — загляни"
 )
 
 
@@ -2206,7 +2079,7 @@ async def cb_info(callback: CallbackQuery, bot: Bot) -> None:
         )
         return
 
-    if section == "faq":
+    if section in {"faq", "help"}:
         text = FAQ_TEXT.format(
             min_sec=config.min_circle_seconds,
             max_sec=config.max_circle_seconds,
@@ -2216,6 +2089,8 @@ async def cb_info(callback: CallbackQuery, bot: Bot) -> None:
             second=config.top_prize_second,
             third=config.top_prize_third,
         )
+        if section == "help":
+            text += "\n\n" + RULES_TEXT
     else:
         text = RULES_TEXT
 
@@ -2243,7 +2118,7 @@ async def render_my_anketa(bot: Bot, chat_id: int, user_id: int) -> bool:
     """
     profile = await dating_db.get_profile(user_id)
 
-    if not (profile and profile.get("anketa_done") and profile.get("video_note_id")):
+    if not (dating_db.has_profile_media(profile) and profile.get("anketa_done")):
         return False
 
     likes = await dating_db.likes_received_count(user_id)
@@ -2290,19 +2165,19 @@ async def render_my_anketa(bot: Bot, chat_id: int, user_id: int) -> bool:
         f" · {pe(config.icon_matches, '🤝')} {matches}",
     ]
 
-    # Клавиатуру меню вешаем на кружок: у текста ниже будут inline-кнопки,
-    # а одно сообщение не может нести обе разом.
-    await bot.send_video_note(
-        chat_id, profile["video_note_id"], reply_markup=MY_ANKETA_MENU
-    )
-
-    await bot.send_message(
-        chat_id,
-        "\n".join(parts),
-        reply_markup=await _anketa_kb(user_id),
-        parse_mode="HTML",
-        link_preview_options=NO_PREVIEW,
-    )
+    keyboard = await _anketa_kb(profile)
+    try:
+        await send_anketa_card(
+            bot, chat_id, profile, "\n".join(parts), keyboard, circle_markup=MY_ANKETA_MENU,
+        )
+    except TelegramBadRequest as exc:
+        if not is_invalid_profile_media(exc):
+            raise
+        # Даже если сохранённое фото или кружок недоступны, можно заменить их.
+        await bot.send_message(
+            chat_id, "Фото или кружок не открывается. Замени его, чтобы вернуть анкету в ленту.",
+            reply_markup=MY_ANKETA_MENU,
+        )
     return True
 
 
@@ -2316,67 +2191,138 @@ async def cmd_my_anketa(message: Message, state: FSMContext, bot: Bot) -> None:
         await start_anketa_wizard(message, state)
 
 
-@router.message(F.text == BTN_NEW_CIRCLE)
-@router.message(F.text == "🎥 Перезаписать кружок")
-async def cmd_new_circle(message: Message, state: FSMContext) -> None:
-    if not await dating_db.has_profile(message.from_user.id):
-        await start_anketa_wizard(message, state)
-        return
+@router.message(F.text.in_({BTN_NEW_MEDIA, BTN_NEW_CIRCLE, "🎥 Перезаписать кружок"}))
+async def cmd_new_media(message: Message, state: FSMContext) -> None:
+    await start_media_edit(message, state, message.from_user)
 
-    await state.set_state(EditStates.circle)
+
+async def start_media_edit(message: Message, state: FSMContext, user: User) -> None:
+    profile = await dating_db.get_profile(user.id)
+    if not profile or not profile.get("anketa_done") or not dating_db.has_profile_media(profile):
+        await start_anketa_wizard(message, state, user=user)
+        return
+    await state.clear()
+    await state.set_state(EditStates.media)
     await message.answer(
-        "🎥 Пришли новый кружок — он заменит текущий в анкете.\n\n"
-        "❗️ Только круглое видео: записанное сейчас или пересланное "
-        f"из другого чата, от {config.min_circle_seconds} "
-        f"до {config.max_circle_seconds} секунд.",
+        "Новое фото или кружок заменит текущее вложение после подтверждения.\n\n" + _media_prompt(),
         reply_markup=RECORD_MENU,
+        parse_mode="HTML",
     )
 
 
-@router.message(EditStates.circle, F.video_note)
+@router.callback_query(F.data.in_({
+    "anketa:media", "anketa:edit", "anketa:rewrite", "anketa:hide", "anketa:show",
+}))
+async def cb_anketa_action(callback: CallbackQuery, state: FSMContext, bot: Bot) -> None:
+    await callback.answer()
+    await state.clear()
+    user = callback.from_user
+    if callback.data == "anketa:media":
+        await start_media_edit(callback.message, state, user)
+    elif callback.data == "anketa:edit":
+        await show_anketa_edit_menu(callback.message, state, user)
+    elif callback.data == "anketa:rewrite":
+        await start_anketa_wizard(callback.message, state, user=user)
+    elif await dating_db.has_profile(user.id):
+        await dating_db.set_active(user.id, callback.data == "anketa:show")
+        await render_my_anketa(bot, callback.message.chat.id, user.id)
+
+
+async def _preview_edit(message: Message, state: FSMContext, profile: dict) -> None:
+    data = await state.get_data()
+    draft = {**profile, "video_note_id": data.get("video_note_id"), "dating_photo_id": data.get("dating_photo_id")}
+    await send_anketa_card(message.bot, message.chat.id, draft, format_profile(draft), CONFIRM_MENU)
+    await state.set_state(EditStates.media_confirm)
+
+
+@router.message(EditStates.media, F.video_note)
 async def edit_circle_done(message: Message, state: FSMContext, bot: Bot) -> None:
+    profile = await dating_db.get_profile(message.from_user.id)
+    await _record_circle_source(message.from_user.id, "native", "edit", "attempt", (profile or {}).get("gender"))
     error = check_circle_duration(message)
     if error:
         await message.answer(error, parse_mode="HTML")
         return
+    if await media_content_ok(message, bot, message.video_note.file_id):
+        await state.update_data(
+            video_note_id=message.video_note.file_id, dating_photo_id=None,
+            circle_duration=circle_duration(message), circle_source="native",
+        )
+        await _preview_edit(message, state, profile or {})
 
-    if not await circle_content_ok(message, bot):
+
+@router.message(EditStates.media, F.photo)
+async def edit_photo_done(message: Message, state: FSMContext, bot: Bot) -> None:
+    if await _save_photo_draft(message, state, bot):
+        profile = await dating_db.get_profile(message.from_user.id)
+        await _preview_edit(message, state, profile or {})
+
+
+@router.message(EditStates.media_confirm, F.text.in_({
+    BTN_CONFIRM_REDO, BTN_CONFIRM_VIDEO_REDO, BTN_CONFIRM_MEDIA_REDO,
+}))
+async def edit_media_redo(message: Message, state: FSMContext) -> None:
+    await cmd_new_media(message, state)
+
+
+@router.message(EditStates.media_confirm, F.text == BTN_CONFIRM_YES)
+async def edit_media_confirm(message: Message, state: FSMContext) -> None:
+    data = await state.get_data()
+    user_id = message.from_user.id
+    if not _valid_profile_draft(data):
+        await cmd_new_media(message, state)
         return
 
-    user_id = message.from_user.id
-    file_id = message.video_note.file_id
-
-    await dating_db.set_circle(user_id, file_id)
-    reset_stats = await dating_db.reset_reactions(user_id)
-
-    try:
-        await db.add_kruzhok(user_id, file_id)
-    except Exception:
-        pass
+    note_id = data.get("video_note_id")
+    if not await dating_db.replace_profile_media(
+        user_id, video_note_id=note_id, dating_photo_id=data.get("dating_photo_id"),
+    ):
+        await start_anketa_wizard(message, state)
+        return
+    if note_id:
+        profile = await dating_db.get_profile(user_id)
+        await _publish_legacy_circle(user_id, note_id, "edit", (profile or {}).get("gender"))
 
     await state.clear()
-
-    text = "✅ <b>Кружок в анкете обновлён!</b>"
-    if reset_stats["likes"] or reset_stats["matches"]:
-        text += "\n\n" + RESET_REACTIONS_NOTICE
-    await message.answer(text, reply_markup=MAIN_MENU, parse_mode="HTML")
-
-
-@router.message(EditStates.circle, F.video)
-async def edit_circle_from_video(message: Message) -> None:
-    """Обычные видео не принимаем — см. step_circle_from_video."""
-    await message.answer(NOT_A_CIRCLE_TEXT, parse_mode="HTML")
+    await message.answer(
+        MODERATION_NOTICE if config.moderation_enabled else "✅ Анкета обновлена!",
+        reply_markup=MAIN_MENU,
+        parse_mode="HTML",
+    )
 
 
-@router.message(EditStates.circle)
-async def edit_circle_wrong(message: Message) -> None:
-    await message.answer(NOT_A_CIRCLE_TEXT, parse_mode="HTML")
+@router.message(EditStates.media, NotCommand())
+async def edit_media_wrong(message: Message) -> None:
+    await message.answer(INVALID_MEDIA_TEXT)
+
+
+@router.message(EditStates.media_confirm, NotCommand())
+async def edit_confirm_wrong(message: Message) -> None:
+    await message.answer("Подтверди новый вариант анкеты или замени вложение.", reply_markup=CONFIRM_MENU)
 
 
 @router.message(F.text == BTN_EDIT_ANKETA)
 @router.message(F.text == "✏️ Изменить анкету")
 async def cmd_edit_anketa(message: Message, state: FSMContext) -> None:
-    await start_anketa_wizard(message, state)
+    await show_anketa_edit_menu(message, state, message.from_user)
+
+
+async def show_anketa_edit_menu(message: Message, state: FSMContext, user: User) -> None:
+    if not await dating_db.has_profile(user.id):
+        await start_anketa_wizard(message, state, user=user)
+        return
+
+    await state.clear()
+    await message.answer(
+        "Что изменить в анкете?",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [
+                InlineKeyboardButton(text="Фото или кружок", callback_data="anketa:media"),
+                InlineKeyboardButton(text="Заполнить заново", callback_data="anketa:rewrite"),
+            ],
+            [InlineKeyboardButton(text="« Назад", callback_data="info:back")],
+        ]),
+    )
 
 
 @router.message(F.text == BTN_HIDE)
@@ -2437,32 +2383,25 @@ async def send_match_card(bot: Bot, chat_id: int, user_id: int) -> bool:
 
     match = matches[0]
 
-    if match.get("video_note_id"):
-        try:
-            await video_notes.send_circle(bot, chat_id, match["video_note_id"])
-        except Exception as e:
-            logger.debug("Кружок симпатии %s не открылся: %s", match["user_id"], e)
-
     left = len(matches) - 1
     header = f"{pe(config.icon_matches, '🤝')} <b>Взаимная симпатия</b>"
     if left:
         header += f" · осталось {left}"
 
-    # Отдельной строки «Написать» нет: имя само по себе ссылка на человека
-    await bot.send_message(
-        chat_id,
-        format_profile(match, header=header, with_link=True),
-        reply_markup=_match_kb(left),
-        parse_mode="HTML",
-        link_preview_options=NO_PREVIEW,
-    )
+    text = format_profile(match, header=header, with_link=True)
+    try:
+        await send_anketa_card(bot, chat_id, match, text, _match_kb(left))
+    except TelegramBadRequest as exc:
+        if not is_invalid_profile_media(exc):
+            raise
+        await send_html(bot, chat_id, text, reply_markup=_match_kb(left), link_preview_options=NO_PREVIEW)
 
     await dating_db.mark_match_seen(user_id, match["user_id"])
     return True
 
 
 async def render_matches(bot: Bot, chat_id: int, user_id: int) -> None:
-    """Раздел «Мои симпатии» — первая непросмотренная карточка.
+    """Раздел «Взаимные симпатии» — первая непросмотренная карточка.
 
     Про непросмотренные лайки здесь не пишем: об этом напоминает общее
     сообщение раз в несколько часов (см. фоновую задачу в main.py).
@@ -2497,6 +2436,7 @@ async def cb_match_next(callback: CallbackQuery, bot: Bot) -> None:
 
 
 @router.message(F.text == BTN_MATCHES)
+@router.message(F.text == "Мои симпатии")
 @router.message(F.text == "3️⃣ Мои симпатии")
 @router.message(Command("matches"))
 async def cmd_matches(message: Message, state: FSMContext, bot: Bot) -> None:
@@ -2506,7 +2446,7 @@ async def cmd_matches(message: Message, state: FSMContext, bot: Bot) -> None:
 
 @router.callback_query(F.data == "open_matches")
 async def cb_open_matches(callback: CallbackQuery, state: FSMContext, bot: Bot) -> None:
-    """Кнопка «Мои симпатии» из уведомления о взаимной симпатии."""
+    """Кнопка «Взаимные симпатии» из уведомления о взаимной симпатии."""
     await callback.answer()
     await state.clear()
     await render_matches(bot, callback.message.chat.id, callback.from_user.id)
@@ -2583,8 +2523,8 @@ async def _pick_demo_circle() -> str | None:
     return await dating_db.any_circle()
 
 
-@router.message(Command("testanketa"))
-@router.message(Command("preview"))
+@admin_commands.message(Command("testanketa"))
+@admin_commands.message(Command("preview"))
 async def cmd_test_anketa(message: Message, bot: Bot) -> None:
     """Показывает анкету так, как её видят другие, ничего не записывая.
 
@@ -2606,6 +2546,10 @@ async def cmd_test_anketa(message: Message, bot: Bot) -> None:
     if arg == "demo":
         profile = dict(DEMO_PROFILE)
         profile["video_note_id"] = await _pick_demo_circle()
+        if not profile["video_note_id"]:
+            samples = await dating_db.random_profiles(user_id, limit=1)
+            if samples:
+                profile["dating_photo_id"] = samples[0].get("dating_photo_id")
         source = "вымышленная анкета"
 
     elif arg.isdigit():
@@ -2621,16 +2565,16 @@ async def cmd_test_anketa(message: Message, bot: Bot) -> None:
     else:
         profile = await dating_db.get_profile(user_id)
         source = "твоя анкета"
-        if not (profile and profile.get("video_note_id")):
+        if not dating_db.has_profile_media(profile):
             await message.answer(
-                "У тебя ещё нет анкеты с кружком.\n\n"
+                "У тебя ещё нет анкеты.\n\n"
                 "Заполни её — /anketa, или посмотри демо — /testanketa demo"
             )
             return
 
-    if not profile.get("video_note_id"):
+    if not dating_db.has_profile_media(profile):
         await message.answer(
-            "Не нашёл ни одного кружка для показа.\n"
+            "Не нашёл ни одной анкеты для показа.\n"
             "Сначала нужна хотя бы одна заполненная анкета."
         )
         return
@@ -2642,33 +2586,13 @@ async def cmd_test_anketa(message: Message, bot: Bot) -> None:
         parse_mode="HTML",
     )
 
-    await message.answer(
-        format_profile(profile, spoiler=True), parse_mode="HTML"
-    )
-
     try:
-        await bot.send_video_note(
-            message.chat.id, profile["video_note_id"], reply_markup=_demo_kb()
-        )
-    except Exception as e:
-        logger.warning("Тестовый показ: кружок не отправился: %s", e)
-        await message.answer(
-            "⚠️ Кружок не отправился — скорее всего, file_id мёртв.\n"
-            "Проверить и почистить: /cleanup"
-        )
-        return
-
-    premium = "есть" if (profile.get("premium_until") or 0) > int(time.time()) else "нет"
-    await message.answer(
-        "✅ <b>Что проверяем</b>\n\n"
-        f"• Имя и описание скрыты под спойлер\n"
-        f"• Метка PREMIUM: {premium}\n"
-        f"• Кружок отправлен как video note (круглый, без полей)\n"
-        f"• Кнопки: две колонки, «еще» раскрывает ещё две\n\n"
-        f"<i>Длина описания: "
-        f"{len(profile.get('bio') or '')}/{config.bio_max_length} символов</i>",
-        parse_mode="HTML",
-    )
+        await send_anketa_card(bot, message.chat.id, profile, format_profile(profile), _demo_kb())
+    except TelegramBadRequest as exc:
+        if not is_invalid_profile_media(exc):
+            raise
+        logger.warning("Тестовый показ: недоступно вложение анкеты %s", profile.get("user_id"))
+        await message.answer("⚠️ Фото или кружок не открывается.")
 
 
 @router.callback_query(F.data.startswith("demo:"))
@@ -2700,7 +2624,18 @@ async def cb_demo(callback: CallbackQuery) -> None:
 # АДМИНСКАЯ СТАТИСТИКА ПО ЗНАКОМСТВАМ
 # ==========================================================================
 
-@router.message(Command("dstats"))
+@admin_commands.message(Command("circlestats"))
+async def cmd_circle_stats(message: Message) -> None:
+    if message.from_user.id not in config.admin_ids:
+        return
+    rows = await dating_db.circle_source_stats()
+    lines = ["📊 <b>Способ создания кружков</b>", "После установки обновления:"]
+    for r in rows:
+        lines.append(f"• {r['gender'] or '?'} / {r['flow']} / {r['source']} / {r['stage']}: {r['total']} событий, {r['people']} пользователей")
+    await message.answer("\n".join(lines) if rows else "Пока нет данных по новым кружкам.", parse_mode="HTML")
+
+
+@admin_commands.message(Command("dstats"))
 async def cmd_dating_stats(message: Message) -> None:
     if message.from_user.id not in config.admin_ids:
         return
@@ -2709,7 +2644,7 @@ async def cmd_dating_stats(message: Message) -> None:
 
     await message.answer(
         "📊 <b>Статистика знакомств</b>\n\n"
-        f"🪪 Анкет с кружком: <b>{stats['profiles']}</b>\n"
+        f"🪪 Анкет с фото или кружком: <b>{stats['profiles']}</b>\n"
         f"👀 Активных (показываются): <b>{stats['active']}</b>\n"
         f"❤️ Лайков всего: <b>{stats['likes']}</b>\n"
         f"🤝 Взаимных симпатий: <b>{stats['matches']}</b>\n"
@@ -2722,7 +2657,7 @@ async def cmd_dating_stats(message: Message) -> None:
 # ОЧИСТКА БАЗЫ (админ)
 # ==========================================================================
 
-@router.message(Command("cleanup"))
+@admin_commands.message(Command("cleanup"))
 async def cmd_cleanup(message: Message, bot: Bot) -> None:
     """Показывает состояние базы и предлагает почистить мёртвые кружки.
 
@@ -2872,7 +2807,7 @@ async def cb_cleanup(callback: CallbackQuery, bot: Bot) -> None:
         await callback.message.answer(text, parse_mode="HTML")
 
 
-@router.message(Command("resettasks"))
+@admin_commands.message(Command("resettasks"))
 async def cmd_reset_tasks(message: Message) -> None:
     """/resettasks [user_id] — обнулить прогресс заданий.
 
@@ -3008,18 +2943,14 @@ TOP_SIZE = 3
 
 
 async def send_top_card(bot: Bot, chat_id: int, index: int) -> None:
-    """Одна анкета из топа: кружок, профиль, место и лайки.
-
-    По одному, а не списком: кружок нельзя показать в общем сообщении,
-    а ради него всё и затевалось.
-    """
+    """Показывает одну анкету из топа с местом и числом лайков."""
     top = await dating_db.top_by_likes(limit=TOP_SIZE)
 
     if not top:
         await bot.send_message(
             chat_id,
             "На этой неделе лайков ещё никто не получил.\n"
-            "Самое время стать первым — запиши кружок поживее.",
+            "Добавь анкету и стань первым в топе.",
             reply_markup=InlineKeyboardMarkup(inline_keyboard=[
                 [InlineKeyboardButton(text="« В топ", callback_data="top:menu")]
             ]),
@@ -3032,12 +2963,6 @@ async def send_top_card(bot: Bot, chat_id: int, index: int) -> None:
 
     member = top[index]
     place = index + 1
-
-    if member.get("video_note_id"):
-        try:
-            await video_notes.send_circle(bot, chat_id, member["video_note_id"])
-        except Exception as e:
-            logger.debug("Топ: кружок %s не открылся: %s", member["user_id"], e)
 
     # У первого места вместо медали — кубок: он и так означает победу,
     # три значка подряд выглядели перегружено
@@ -3063,10 +2988,13 @@ async def send_top_card(bot: Bot, chat_id: int, index: int) -> None:
             text="« Вернуться в меню", callback_data="dating_menu"
         )
 
-    await send_html(
-        bot, chat_id, text,
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[button]]),
-    )
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[[button]])
+    try:
+        await send_anketa_card(bot, chat_id, member, text, keyboard)
+    except TelegramBadRequest as exc:
+        if not is_invalid_profile_media(exc):
+            raise
+        await send_html(bot, chat_id, text, reply_markup=keyboard)
 
 
 @router.callback_query(F.data == "top:me")

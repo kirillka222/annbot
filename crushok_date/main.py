@@ -7,7 +7,7 @@ from typing import NoReturn
 from aiogram import Bot, Dispatcher, F
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
-from aiogram.fsm.storage.memory import MemoryStorage
+from aiogram.fsm.storage.memory import MemoryStorage, SimpleEventIsolation
 from aiogram.types import ErrorEvent, PreCheckoutQuery, Message, SuccessfulPayment
 
 import dating_db
@@ -18,7 +18,6 @@ from handlers import (
     admin, browse, common, dating, premium, profile, shop, tasks,
 )
 from logging_middleware import (
-    ActivityMiddleware,
     BanMiddleware,
     LoggingMiddleware,
     SubscriptionGateMiddleware,
@@ -50,13 +49,10 @@ async def setup_bot() -> Bot:
 
 def setup_dispatcher() -> Dispatcher:
     """Создает и настраивает диспетчер с роутерами."""
-    dp = Dispatcher(storage=MemoryStorage())
+    dp = Dispatcher(storage=MemoryStorage(), events_isolation=SimpleEventIsolation())
 
     # Подключаем middleware для логирования
     dp.update.outer_middleware(LoggingMiddleware())
-
-    # Middleware, отменяющая авто-показ первого кружка при любой активности пользователя
-    dp.update.outer_middleware(ActivityMiddleware())
 
     # Бан: забаненный не должен доходить ни до одного хендлера.
     # Ставится ПЕРЕД проверкой подписки — незачем предлагать подписаться
@@ -65,14 +61,15 @@ def setup_dispatcher() -> Dispatcher:
 
     # Middleware обязательной подписки: пока пользователь не подписался,
     # ни одна кнопка и ни одно сообщение до хендлеров не доходит.
-    # Регистрируется ПОСЛЕ ActivityMiddleware, чтобы таймер авто-показа
-    # успевал отменяться даже у заблокированных пользователей.
     dp.update.outer_middleware(SubscriptionGateMiddleware())
 
     # Регистрируем все роутеры.
-    # dating.router идёт ПЕРВЫМ: он обслуживает кнопки главного меню и ленту
-    # анкет, и должен перехватывать их раньше старых обработчиков.
+    # Команды администратора и точные пункты меню раньше catch-all FSM.
+    # Сериализация обновлений одного пользователя защищает от двойных нажатий.
     routers = [
+        admin.router,
+        dating.admin_commands,
+        tasks.router,
         dating.router,
         # premium.router обязан идти ПЕРЕД shop.router: оба ловят
         # successful_payment, и оплата подписки не должна превратиться
@@ -81,9 +78,7 @@ def setup_dispatcher() -> Dispatcher:
         common.router,
         profile.router,
         browse.router,
-        tasks.router,
         shop.router,
-        admin.router,
     ]
 
     for router in routers:
@@ -276,10 +271,10 @@ async def log_database_state() -> None:
 
             cur = await conn.execute(
                 "SELECT COUNT(*) FROM users WHERE anketa_done = 1 "
-                "AND video_note_id IS NOT NULL"
+                "AND (video_note_id IS NOT NULL OR dating_photo_id IS NOT NULL)"
             )
             row = await cur.fetchone()
-            logger.info("   анкет с кружком: %s", row[0] if row else 0)
+            logger.info("   анкет с фото или кружком: %s", row[0] if row else 0)
     except Exception as e:
         logger.warning("Не удалось прочитать состояние базы: %s", e)
 
@@ -292,6 +287,7 @@ async def main() -> None:
 
     bot = None
     dp = None
+    bio_monitor = None
 
     lock = acquire_single_instance_lock()
     if lock is None:
@@ -335,7 +331,8 @@ async def main() -> None:
         logger.info("✅ Бот успешно запущен и готов к работе!")
         logger.info("Начинаю polling...")
 
-        await dp.start_polling(bot)
+        bio_monitor = asyncio.create_task(tasks.monitor_referral_bios(bot, dp))
+        await dp.start_polling(bot, close_bot_session=False)
 
     except KeyboardInterrupt:
         logger.info("⏹️ Получен сигнал остановки (Ctrl+C)")
@@ -343,6 +340,9 @@ async def main() -> None:
         logger.critical(f"❌ КРИТИЧЕСКАЯ ОШИБКА при запуске бота: {e}", exc_info=True)
         raise
     finally:
+        if bio_monitor is not None:
+            bio_monitor.cancel()
+            await asyncio.gather(bio_monitor, return_exceptions=True)
         if bot or dp:
             await graceful_shutdown(bot, dp)
         logger.info("👋 Работа бота завершена")

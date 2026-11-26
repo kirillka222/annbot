@@ -1,4 +1,3 @@
-import asyncio
 import html
 import logging
 
@@ -37,43 +36,19 @@ ARROW_EMOJI = get_premium_emoji(getattr(config, 'icon_emoji_arrow', ''), "👉")
 # Приветствие для новичка — сразу ведёт в мастер анкеты
 WELCOME_NEW = (
     f"<b>{WELCOME_EMOJI} Привет, {{name}}!</b>\n\n"
-    f"Это знакомства, где вместо фото — <b>кружок</b>.\n\n"
-    f"<i>{USER_EMOJI} Записываешь короткое круглое видео вместо фото</i>\n"
+    f"Здесь можно создать анкету <b>с фото или кружком</b>.\n\n"
+    f"<i>{USER_EMOJI} Добавь фото или запиши короткое круглое видео</i>\n"
     f"<i>{COIN_EMOJI} Смотришь такие же живые анкеты других</i>\n"
     f"<i>{HEART_EMOJI} Ставишь ❤️ — при взаимной симпатии бот даст контакт</i>\n\n"
-    f"<b>Живое видео цепляет сильнее фото. Вот пара анкет прямо сейчас {ARROW_EMOJI}</b>"
+    f"<b>Вот как выглядят анкеты {ARROW_EMOJI}</b>"
 )
 
 
-# Приветствие для тех, у кого анкета уже есть.
-# Про входящие лайки здесь намеренно молчим: они показываются в самой ленте
-# первыми, а строка со счётчиком путала — люди шли за ней в «Мои симпатии»,
-# где лежат только состоявшиеся взаимные.
+# Входящие лайки открываются кнопкой «Меня оценили».
 WELCOME_BACK = (
     f"<b>{WELCOME_EMOJI} С возвращением, {{name}}!</b>\n\n"
     f"Выбери, что делаем дальше 👇"
 )
-
-
-# ==========================================================================
-# АВТО-ПОКАЗ (оставлен для совместимости с ActivityMiddleware)
-# ==========================================================================
-
-AUTO_SHOW_DELAY = 10
-
-_pending_auto_show: dict[int, asyncio.Task] = {}
-
-
-def cancel_pending_auto_show(user_id: int) -> None:
-    """Отменяет отложенную задачу для пользователя, если она есть.
-
-    Раньше по таймеру автоматически показывался первый кружок. Сейчас новичок
-    сразу попадает в мастер анкеты, поэтому механизм не используется, но
-    функция остаётся: её вызывает ActivityMiddleware.
-    """
-    task = _pending_auto_show.pop(user_id, None)
-    if task is not None and not task.done():
-        task.cancel()
 
 
 # ==========================================================================
@@ -82,22 +57,21 @@ def cancel_pending_auto_show(user_id: int) -> None:
 
 async def _greet(message: Message, state: FSMContext, bot: Bot) -> None:
     """Общая логика приветствия: новичка ведём в анкету, остальных — в меню."""
+    await state.clear()
     user_id = message.from_user.id
-    name = message.from_user.first_name or "друг"
+    name = html.escape(message.from_user.first_name or "друг")
 
     profile = await dating_db.get_profile(user_id)
     has_anketa = bool(
-        profile and profile.get("anketa_done") and profile.get("video_note_id")
+        profile and profile.get("anketa_done") and dating_db.has_profile_media(profile)
     )
 
     if not has_anketa:
         await message.answer(WELCOME_NEW.format(name=name), parse_mode="HTML")
 
-        # Первая демо-анкета придёт через 10 секунд — пусть человек успеет
-        # прочитать приветствие. Запускаем фоном, чтобы не держать хендлер.
         from handlers.dating import onboarding_flow
 
-        asyncio.create_task(onboarding_flow(bot, message.chat.id, user_id))
+        await onboarding_flow(bot, message.chat.id, user_id)
         return
 
     keyboard = MAIN_MENU if profile.get("is_active") else SLEEP_MENU
@@ -122,16 +96,18 @@ async def cmd_start_ref(
         message.from_user.id, message.from_user.username, referrer_id
     )
 
-    if existing is None and referrer_id is not None:
-        awarded = await db.complete_task(referrer_id, "invite_friend", 3)
-        if awarded:
-            try:
-                await bot.send_message(
-                    referrer_id,
-                    "🤝 По твоей ссылке пришёл новый пользователь!",
-                )
-            except Exception:
-                pass
+    if (
+        existing is None and referrer_id is not None
+        and await db.get_user(referrer_id) is not None
+        and await db.referral_count(referrer_id) == 1
+    ):
+        try:
+            await bot.send_message(
+                referrer_id,
+                "🤝 По твоей ссылке пришёл новый пользователь!",
+            )
+        except Exception:
+            pass
 
     await db.log_bot_start(message.from_user.id, is_new=existing is None)
     await db.mark_started(message.from_user.id)
@@ -154,17 +130,18 @@ async def cmd_start(message: Message, state: FSMContext, bot: Bot) -> None:
 async def cmd_help(message: Message) -> None:
     await message.answer(
         "<b>Как работает бот</b>\n\n"
-        "1️⃣ Смотреть анкеты — лента: сначала кружок, под ним описание.\n"
+        "1️⃣ Смотреть анкеты — новые анкеты с фото или кружками.\n"
         "   ❤️ — нравится, 👎 — дальше, 💤 — закончить, ⚠️ — жалоба.\n"
         "   Можно просто написать текст — он уйдёт вместе с лайком.\n\n"
-        "2️⃣ Моя анкета — посмотреть и изменить свою, перезаписать кружок.\n"
-        "3️⃣ Мои симпатии — взаимные лайки и контакты.\n"
+        "2️⃣ Моя анкета — посмотреть и изменить свою, заменить фото или кружок.\n"
+        "3️⃣ Меня оценили — входящие лайки.\n"
+        "4️⃣ Взаимные симпатии — взаимные лайки и контакты.\n"
         "⭐ Премиум — безлимит анкет, буст и другие плюшки.\n"
-        "4️⃣ Отдохнуть — временно скрыть анкету.\n\n"
+        "Отдохнуть — временно скрыть анкету.\n\n"
         "Новая анкета проходит модерацию — обычно 1–24 часа.\n\n"
         "Команды: /anketa — заполнить заново, /testanketa — посмотреть "
         "свою анкету глазами других, /search — лента, "
-        "/me — моя анкета, /matches — симпатии, /menu — меню.",
+        "/me — моя анкета, /likes — входящие, /matches — симпатии, /menu — меню.",
         reply_markup=MAIN_MENU,
         parse_mode="HTML",
     )
@@ -175,22 +152,12 @@ async def cmd_help(message: Message) -> None:
 @router.message(F.text == "» Назад в меню")
 async def back_to_menu(message: Message, state: FSMContext) -> None:
     await state.clear()
-    cancel_pending_auto_show(message.from_user.id)
     await message.answer("Главное меню:", reply_markup=MAIN_MENU)
 
 
 # ==========================================================================
 # ОСТАЛЬНЫЕ ПУНКТЫ МЕНЮ
 # ==========================================================================
-
-@router.message(F.text == "🎯 Задания")
-@router.message(F.text == "Задания")
-@router.message(Command("tasks"))
-async def cmd_tasks_from_menu(message: Message) -> None:
-    from handlers.tasks import show_tasks
-
-    await show_tasks(message)
-
 
 @router.message(F.text == "Премиум")
 @router.message(F.text == "⭐ Премиум")

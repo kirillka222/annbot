@@ -1100,13 +1100,6 @@ async def cb_go_shop(callback: CallbackQuery) -> None:
     await show_shop(callback.message)
 
 
-@router.callback_query(F.data == "go_tasks")
-async def cb_go_tasks(callback: CallbackQuery) -> None:
-    await safe_answer(callback)
-    from handlers.tasks import show_tasks
-    await show_tasks(callback.message)
-
-
 @router.callback_query(F.data == "retry_browse")
 async def cb_retry_browse(callback: CallbackQuery, bot: Bot) -> None:
     await safe_answer(callback)
@@ -1158,13 +1151,6 @@ async def cb_check_subscription(callback: CallbackQuery, bot: Bot) -> None:
         await callback.message.delete()
     except Exception:
         pass
-
-    awarded = await db.complete_task(user_id, "subscribe_channels", 2)
-    if awarded:
-        try:
-            await bot.send_message(user_id, "✅ Задание «Подписаться на каналы» выполнено! +2 монеты")
-        except Exception:
-            pass
 
     await _next_kruzhok_no_delay(user_id, bot, callback.message.chat.id, user=callback.from_user)
 

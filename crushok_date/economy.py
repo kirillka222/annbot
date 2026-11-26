@@ -100,17 +100,17 @@ async def is_premium(user_id: int) -> bool:
 async def grant_premium(user_id: int, days: int) -> int:
     """Выдаёт премиум. Если он уже есть — срок продлевается, а не сбрасывается."""
     now = int(time.time())
-    current = await get_premium_until(user_id)
-    start = current if current > now else now
-    until = start + days * DAY
-
     async with aiosqlite.connect(config.db_path) as conn:
         await conn.execute(
-            "UPDATE users SET premium_until = ? WHERE user_id = ?", (until, user_id)
+            "UPDATE users SET premium_until = MAX(COALESCE(premium_until, 0), ?) + ? "
+            "WHERE user_id = ?",
+            (now, days * DAY, user_id),
         )
+        cur = await conn.execute("SELECT premium_until FROM users WHERE user_id = ?", (user_id,))
+        row = await cur.fetchone()
         await conn.commit()
 
-    return until
+    return row[0] if row else now + days * DAY
 
 
 async def revoke_premium(user_id: int) -> None:
@@ -134,24 +134,29 @@ async def has_claimed_tasks_reward(user_id: int) -> bool:
         return bool(row and row[0])
 
 
-async def claim_tasks_reward(user_id: int, days: int) -> int | None:
-    """Выдаёт бесплатный премиум за выполненные задания. Ровно один раз.
-
-    Флаг ставится одним UPDATE с условием - двойное нажатие кнопки не выдаст
-    подписку дважды. None означает, что награду уже забирали.
-    """
+async def claim_tasks_reward(user_id: int, checked_at: int) -> int | None:
+    """Выдаёт сутки VIP после подтверждения подписки и актуальной проверки био."""
+    now = int(time.time())
     async with aiosqlite.connect(config.db_path) as conn:
         cur = await conn.execute(
-            "UPDATE users SET tasks_reward_claimed = 1 "
-            "WHERE user_id = ? AND COALESCE(tasks_reward_claimed, 0) = 0",
-            (user_id,),
+            """
+            UPDATE users
+            SET tasks_reward_claimed = 1,
+                premium_until = MAX(COALESCE(premium_until, 0), ?) + ?
+            WHERE user_id = ? AND COALESCE(tasks_reward_claimed, 0) = 0 AND banned = 0
+              AND EXISTS (
+                SELECT 1 FROM ref_bio_checks WHERE user_id = users.user_id
+                  AND found = 1 AND checked_at = ? AND present_since <= ?
+              )
+            """,
+            (now, DAY, user_id, checked_at, checked_at - DAY),
         )
         if not cur.rowcount:
-            await conn.rollback()
             return None
+        cur = await conn.execute("SELECT premium_until FROM users WHERE user_id = ?", (user_id,))
+        row = await cur.fetchone()
         await conn.commit()
-
-    return await grant_premium(user_id, days)
+        return row[0]
 
 
 # Всё, что дальше этого срока, считаем бессрочной подпиской
@@ -330,9 +335,11 @@ async def daily_shown(user_id: int) -> int:
 
 async def daily_left(user_id: int) -> int | None:
     """Сколько анкет осталось сегодня. None — безлимит (премиум)."""
-    if await is_premium(user_id):
+    async with aiosqlite.connect(config.db_path) as conn:
+        row = await (await conn.execute("SELECT COALESCE(u.premium_until,0),COALESCE(d.shown,0) FROM users u LEFT JOIN dating_daily d ON d.user_id=u.user_id AND d.day=? WHERE u.user_id=?", (_today(),user_id))).fetchone()
+    if row and row[0] > int(time.time()):
         return None
-    return max(0, config.daily_profile_limit - await daily_shown(user_id))
+    return max(0, config.daily_profile_limit - (row[1] if row else 0))
 
 
 async def register_shown(user_id: int) -> None:

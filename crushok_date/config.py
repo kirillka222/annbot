@@ -1,4 +1,5 @@
 import os
+import re
 from dataclasses import dataclass, field
 
 from dotenv import load_dotenv
@@ -7,7 +8,7 @@ load_dotenv()
 
 
 def _parse_admin_ids(raw: str) -> set[int]:
-    return {int(p.strip()) for p in raw.split(",") if p.strip().isdigit()}
+    return {int(p) for p in re.split(r"[,;\s]+", raw.strip()) if p.isdigit()}
 
 
 def _parse_channels(raw: str) -> list[dict]:
@@ -178,15 +179,8 @@ class Config:
     moderation_enabled: bool = os.getenv("MODERATION_ENABLED", "False").lower() == "true"
 
     # ===== ЗНАКОМСТВО НОВИЧКА =====
-    # Две демо-анкеты приходят сами: сначала женская, потом мужская,
-    # следом предложение создать свою. Значения в секундах.
-    onboarding_first_delay: int = int(os.getenv("ONBOARDING_FIRST_DELAY", "5"))
-    onboarding_second_delay: int = int(os.getenv("ONBOARDING_SECOND_DELAY", "7"))
-    onboarding_cta_delay: int = int(os.getenv("ONBOARDING_CTA_DELAY", "5"))
-
-    # Какие анкеты показывать новичку. Через запятую user_id — например
-    # «123456789,987654321». Первым идёт первый в списке.
-    # Пусто — берутся случайные: женская, затем мужская.
+    # Приоритетные анкеты для знакомства, через запятую. Для показа подходят
+    # анкеты с кружками. Сначала показывается женская анкета, затем мужская.
     onboarding_profiles: list[int] = field(
         default_factory=lambda: [
             int(x) for x in os.getenv("ONBOARDING_PROFILES", "").replace(" ", "").split(",")
@@ -217,9 +211,6 @@ class Config:
 
     # Максимальная длина описания «о себе»
     bio_max_length: int = int(os.getenv("BIO_MAX_LENGTH", "50"))
-
-    # Бесплатный премиум за выполнение всех заданий (выдаётся один раз)
-    tasks_premium_days: int = int(os.getenv("TASKS_PREMIUM_DAYS", "3"))
 
     # Сколько раз показывать пояснение про лайки новичку
     # Сколько первых лайков сопровождать пояснением про симпатию.
