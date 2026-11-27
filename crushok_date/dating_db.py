@@ -1475,6 +1475,31 @@ async def profiles_viewed_count(user_id: int) -> int:
         return row[0] if row else 0
 
 
+PHOTO_PROFILE_FILTER = "anketa_done = 1 AND NULLIF(dating_photo_id, '') IS NOT NULL"
+
+
+async def admin_photo_profiles_page(page: int, page_size: int) -> tuple[int, int, list[dict]]:
+    """Возвращает число фотоанкет и запрошенную страницу из одного снимка базы."""
+    async with aiosqlite.connect(config.db_path) as conn:
+        conn.row_factory = aiosqlite.Row
+        await conn.execute("BEGIN")
+        cur = await conn.execute(f"SELECT COUNT(*) FROM users WHERE {PHOTO_PROFILE_FILTER}")
+        total = (await cur.fetchone())[0]
+        page = max(0, min(page, (total - 1) // page_size))
+        cur = await conn.execute(
+            f"""
+            SELECT user_id, username, name, age, is_active, banned,
+                   COALESCE(moderation, 'approved') AS moderation
+            FROM users
+            WHERE {PHOTO_PROFILE_FILTER}
+            ORDER BY last_active DESC, user_id DESC
+            LIMIT ? OFFSET ?
+            """,
+            (page_size, page * page_size),
+        )
+        return total, page, [dict(row) for row in await cur.fetchall()]
+
+
 async def admin_stats() -> dict:
     """Сводка по знакомствам для админской статистики."""
     now = int(time.time())
@@ -1495,6 +1520,7 @@ async def admin_stats() -> dict:
 
         stats = {
             "profiles": await num(f"SELECT COUNT(*) FROM users WHERE {anketa}"),
+            "photo_profiles": await num(f"SELECT COUNT(*) FROM users WHERE {PHOTO_PROFILE_FILTER}"),
             "profiles_active": await num(
                 f"SELECT COUNT(*) FROM users WHERE {anketa} AND is_active = 1"
             ),

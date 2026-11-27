@@ -160,7 +160,8 @@ ADMIN_PANEL_TEXT = (
     "Команды по пользователям:\n"
     "<code>/user id</code> или <code>/user @username</code> — карточка со статистикой\n"
     "<code>/deluser id</code> или <code>/deluser @username</code> — удалить\n"
-    "<code>/circles</code> — все кружки · <code>/stats</code> — общая статистика\n\n"
+    "<code>/circles</code> — все кружки · <code>/photos</code> — анкеты с фото\n"
+    "<code>/stats</code> — общая статистика\n\n"
     "Выберите действие:"
 )
 
@@ -169,7 +170,10 @@ def _admin_panel_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [InlineKeyboardButton(text="📊 Статистика", callback_data="admin_stats")],
-            [InlineKeyboardButton(text="📹 Все кружки", callback_data="acp:0")],
+            [
+                InlineKeyboardButton(text="📹 Все кружки", callback_data="acp:0"),
+                InlineKeyboardButton(text="📷 Анкеты с фото", callback_data="app:0"),
+            ],
             [InlineKeyboardButton(text="📌 Закреплённые", callback_data="acpinned")],
             [InlineKeyboardButton(text="🗑 Удалить все кружки", callback_data="admin_delete_all_circles")],
             [InlineKeyboardButton(text="👥 Список пользователей", callback_data="admin_users_list")],
@@ -219,6 +223,10 @@ async def admin_stats(callback: CallbackQuery) -> None:
 
     keyboard = InlineKeyboardMarkup(
         inline_keyboard=[
+            [
+                InlineKeyboardButton(text="📹 Кружки", callback_data="acp:0"),
+                InlineKeyboardButton(text="📷 Анкеты с фото", callback_data="app:0"),
+            ],
             [InlineKeyboardButton(text="« Назад", callback_data="admin_back")]
         ]
     )
@@ -873,10 +881,13 @@ def _stats_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
-                InlineKeyboardButton(text="🔄 Обновить", callback_data="stats_refresh"),
                 InlineKeyboardButton(text="📹 Кружки", callback_data="acp:0"),
+                InlineKeyboardButton(text="📷 Анкеты с фото", callback_data="app:0"),
             ],
-            [InlineKeyboardButton(text="❌ Закрыть", callback_data="admin_close")],
+            [
+                InlineKeyboardButton(text="🔄 Обновить", callback_data="stats_refresh"),
+                InlineKeyboardButton(text="❌ Закрыть", callback_data="admin_close"),
+            ],
         ]
     )
 
@@ -931,6 +942,7 @@ async def _build_stats_text() -> str:
         "",
         "🪪 <b>Анкеты</b>",
         f"• Заполнено: <b>{ds['profiles']}</b> из {st['users_total']} ({anketa_rate}%)",
+        f"• Фотоанкет в базе: <b>{ds['photo_profiles']}</b>",
         f"• Показываются: <b>{ds['profiles_active']}</b> · "
         f"скрыто: <b>{ds['profiles'] - ds['profiles_active']}</b>",
         f"• Парней: <b>{ds['profiles_male']}</b> · девушек: <b>{ds['profiles_female']}</b>",
@@ -987,6 +999,104 @@ async def _build_stats_text() -> str:
             lines.append(f"{i}. {_fmt_user_label(row)} — {row['invited']} чел.")
 
     return "\n".join(lines)
+
+
+# ==========================================================================
+# АНКЕТЫ С ФОТО (/photos)
+# ==========================================================================
+
+async def _show_photo_profiles(message: Message, page: int, *, edit: bool = False) -> None:
+    page_size = max(1, min(config.admin_circles_per_page, 20))
+    total, page, profiles = await dating_db.admin_photo_profiles_page(page, page_size)
+    pages = max(1, (total + page_size - 1) // page_size)
+    lines = ["📷 <b>Анкеты с фото</b>"]
+    rows = []
+
+    if not profiles:
+        lines += ["", "Анкет с фото пока нет."]
+    else:
+        lines += [f"Всего: <b>{total}</b> · страница <b>{page + 1}/{pages}</b>", ""]
+        for number, profile in enumerate(profiles, page * page_size + 1):
+            user_id = profile["user_id"]
+            name = (profile["name"] or "Без имени")[:40]
+            username = f" · @{esc(profile['username'])}" if profile["username"] else ""
+            status = {
+                dating_db.MOD_PENDING: "на модерации",
+                dating_db.MOD_REJECTED: "отклонена",
+            }.get(profile["moderation"], "активна" if profile["is_active"] else "скрыта")
+            if profile["banned"]:
+                status = "пользователь забанен"
+            lines.append(f"{number}. <b>{esc(name)}</b>, {profile['age'] or '—'}{username}")
+            lines.append(f"    ID <code>{user_id}</code> · {status}")
+            rows.append([
+                InlineKeyboardButton(text=f"📷 {number}. {name}", callback_data=f"apv:{user_id}:{page}")
+            ])
+
+        if pages > 1:
+            nav = []
+            if page > 0:
+                nav.append(InlineKeyboardButton(text="⬅️", callback_data=f"app:{page - 1}"))
+            nav.append(InlineKeyboardButton(text=f"{page + 1}/{pages}", callback_data="acnoop"))
+            if page + 1 < pages:
+                nav.append(InlineKeyboardButton(text="➡️", callback_data=f"app:{page + 1}"))
+            rows.append(nav)
+
+    rows.append([InlineKeyboardButton(text="« В админку", callback_data="admin_back")])
+    text = "\n".join(lines)
+    keyboard = InlineKeyboardMarkup(inline_keyboard=rows)
+    if edit and message.text is not None:
+        try:
+            await message.edit_text(text, reply_markup=keyboard, parse_mode="HTML")
+            return
+        except TelegramBadRequest as exc:
+            if "message is not modified" in exc.message.lower():
+                return
+    await message.answer(text, reply_markup=keyboard, parse_mode="HTML")
+
+
+@router.message(Command("photos"))
+async def cmd_photos(message: Message) -> None:
+    if not _is_admin(message.from_user.id):
+        await message.answer("⛔ У вас нет доступа к этой команде.")
+        return
+    await _show_photo_profiles(message, 0)
+
+
+@router.callback_query(F.data.regexp(r"^app:[0-9]{1,9}$"))
+async def cb_photos_page(callback: CallbackQuery) -> None:
+    if not _is_admin(callback.from_user.id):
+        await safe_answer(callback, "⛔ Нет доступа", show_alert=True)
+        return
+    await safe_answer(callback)
+    await _show_photo_profiles(callback.message, int(callback.data.split(":")[1]), edit=True)
+
+
+@router.callback_query(F.data.regexp(r"^apv:-?[0-9]{1,18}:[0-9]{1,9}$"))
+async def cb_photo_profile(callback: CallbackQuery, bot: Bot) -> None:
+    if not _is_admin(callback.from_user.id):
+        await safe_answer(callback, "⛔ Нет доступа", show_alert=True)
+        return
+    _, raw_user_id, page = callback.data.split(":")
+    user_id = int(raw_user_id)
+    profile = await dating_db.get_profile(user_id)
+    if not profile or not profile["anketa_done"] or not profile["dating_photo_id"]:
+        await safe_answer(callback, "У этой анкеты больше нет фото.", show_alert=True)
+        await _show_photo_profiles(callback.message, int(page), edit=True)
+        return
+
+    await safe_answer(callback)
+    from handlers.dating import format_profile, is_invalid_profile_media, send_anketa_card
+
+    caption = f"{format_profile(profile)}\n\nID <code>{user_id}</code>"
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="« К списку", callback_data=f"app:{page}")
+    ]])
+    try:
+        await send_anketa_card(bot, callback.message.chat.id, profile, caption, keyboard)
+    except TelegramBadRequest as exc:
+        if not is_invalid_profile_media(exc):
+            raise
+        await callback.message.answer("⚠️ Фото недоступно.", reply_markup=keyboard)
 
 
 # ==========================================================================
