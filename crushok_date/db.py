@@ -5,6 +5,8 @@ import aiosqlite
 
 from config import config
 
+MANAGED_PROFILE_ID_CEILING = -1_000_000_000_000
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (
     user_id      INTEGER PRIMARY KEY,
@@ -373,7 +375,11 @@ async def set_priority(user_id: int, priority: int) -> None:
 async def create_seed_profile(video_id: str, label: str) -> int:
     """Создаёт тестовый (посевной) профиль с кружком для наполнения ленты контентом."""
     async with aiosqlite.connect(config.db_path) as db:
-        cur = await db.execute("SELECT MIN(user_id) FROM users WHERE is_seed = 1")
+        await db.execute("BEGIN IMMEDIATE")
+        cur = await db.execute(
+            "SELECT MIN(user_id) FROM users WHERE is_seed = 1 AND user_id > ?",
+            (MANAGED_PROFILE_ID_CEILING,),
+        )
         row = await cur.fetchone()
         next_id = (row[0] - 1) if row and row[0] is not None else -1
 
@@ -1208,6 +1214,27 @@ async def pending_ref_bio_checks(due_at: int) -> list[int]:
             (due_at,),
         )
         return [row[0] for row in await cur.fetchall()]
+
+
+async def ref_bio_users_page(page: int, page_size: int) -> tuple[int, int, list[dict]]:
+    """Пользователи, у которых последняя проверка нашла ссылку в био."""
+    source = "FROM ref_bio_checks b JOIN users u ON u.user_id = b.user_id WHERE b.found = 1"
+    async with aiosqlite.connect(config.db_path) as conn:
+        conn.row_factory = aiosqlite.Row
+        await conn.execute("BEGIN")
+        cur = await conn.execute(f"SELECT COUNT(*) {source}")
+        total = (await cur.fetchone())[0]
+        page = max(0, min(page, (total - 1) // page_size))
+        cur = await conn.execute(
+            f"""
+            SELECT u.user_id, u.username, u.name, b.checked_at
+            {source}
+            ORDER BY b.checked_at DESC, u.user_id DESC
+            LIMIT ? OFFSET ?
+            """,
+            (page_size, page * page_size),
+        )
+        return total, page, [dict(row) for row in await cur.fetchall()]
 
 
 # ========== ЗАДАНИЯ: СТРИК (ДНИ ПОДРЯД) ==========
@@ -2088,6 +2115,7 @@ async def admin_delete_user(user_id: int) -> dict | None:
             ("ads_disabled", "user_id"),
             ("ads_free_views", "user_id"),
             ("ref_bio_checks", "user_id"),
+            ("vipmail_reveals", "user_id"),
             ("user_streaks", "user_id"),
             ("user_bought_views", "user_id"),
             ("sub_gate", "user_id"),

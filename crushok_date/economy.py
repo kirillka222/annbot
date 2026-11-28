@@ -36,6 +36,9 @@ CREATE TABLE IF NOT EXISTS dating_daily (
     shown    INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (user_id, day)
 );
+CREATE TABLE IF NOT EXISTS premium_payments (
+    charge_id TEXT PRIMARY KEY NOT NULL
+);
 """
 
 USER_COLUMNS = [
@@ -97,10 +100,17 @@ async def is_premium(user_id: int) -> bool:
     return await get_premium_until(user_id) > int(time.time())
 
 
-async def grant_premium(user_id: int, days: int) -> int:
-    """Выдаёт премиум. Если он уже есть — срок продлевается, а не сбрасывается."""
+async def grant_premium(user_id: int, days: int, *, charge_id: str | None = None) -> int:
+    """Выдаёт или продлевает премиум. Возвращает 0 для уже обработанной оплаты."""
     now = int(time.time())
     async with aiosqlite.connect(config.db_path) as conn:
+        if charge_id is not None:
+            payment = await conn.execute(
+                "INSERT INTO premium_payments (charge_id) VALUES (?) ON CONFLICT(charge_id) DO NOTHING",
+                (charge_id,),
+            )
+            if not payment.rowcount:
+                return 0
         await conn.execute(
             "UPDATE users SET premium_until = MAX(COALESCE(premium_until, 0), ?) + ? "
             "WHERE user_id = ?",

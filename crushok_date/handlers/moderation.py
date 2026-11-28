@@ -126,10 +126,10 @@ async def send_next_pending(bot: Bot, chat_id: int, admin_id: int) -> None:
                 raise
             logger.warning("Вложение анкеты %s не открывается на модерации", user_id)
             if await dating_db.set_moderation(
-                user_id, dating_db.MOD_REJECTED, "фото или кружок не открывается", revision=revision,
+                user_id, dating_db.MOD_REJECTED, "вложение анкеты не открывается", revision=revision,
             ):
                 await bot.send_message(
-                    chat_id, "⚠️ Фото или кружок не открывается. Анкета отклонена.",
+                    chat_id, "⚠️ Вложение анкеты не открывается. Анкета отклонена.",
                 )
 
     await bot.send_message(
@@ -173,7 +173,7 @@ async def cmd_mod_stats(message: Message) -> None:
         f"🔍 <b>Модерация</b>\n\n"
         f"⏳ Ждут проверки: <b>{pending}</b>\n"
         f"✅ Одобрено и активно: <b>{stats['active']}</b>\n"
-        f"🪪 Всего анкет с фото или кружком: <b>{stats['profiles']}</b>\n\n"
+        f"🪪 Всего анкет с фото, видео или кружком: <b>{stats['profiles']}</b>\n\n"
         f"Открыть очередь: /moderation",
         parse_mode="HTML",
     )
@@ -283,7 +283,7 @@ async def cb_moderation(callback: CallbackQuery, bot: Bot) -> None:
                 "❌ <b>Анкета не прошла модерацию</b>\n\n"
                 f"Причина: {esc(user_reason)}.\n\n"
                 "Заполните анкету заново — команда /anketa. "
-                "Добавьте фото или кружок, на котором хорошо видно лицо.",
+                "Добавьте фото, видео или кружок, где хорошо видно лицо.",
                 parse_mode="HTML",
             )
         except Exception:

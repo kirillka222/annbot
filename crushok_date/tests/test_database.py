@@ -40,6 +40,40 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
             row=await (await c.execute('SELECT COUNT(*) FROM dating_likes WHERE from_id=1001 AND to_id=1002')).fetchone()
             self.assertEqual(row[0],1)
 
+    async def test_video_profiles_work_for_users_and_admin(self):
+        config.moderation_enabled = True
+        await dating_db.replace_profile_media(1002, dating_video_id="user_video")
+        await dating_db.init_dating_db()
+        self.assertTrue(await dating_db.has_profile(1002))
+        profile = await dating_db.get_profile(1002)
+        self.assertIsNone(profile["video_note_id"])
+        self.assertIsNone(profile["dating_photo_id"])
+        self.assertIsNone(await dating_db.next_candidate(1001))
+        pending = (await dating_db.moderation_queue())[0]
+        self.assertEqual(pending["dating_video_id"], "user_video")
+        self.assertTrue(await dating_db.set_moderation(
+            1002, dating_db.MOD_APPROVED, revision=pending["moderation_revision"],
+        ))
+        self.assertEqual((await dating_db.next_candidate(1001))["dating_video_id"], "user_video")
+        await dating_db.add_like(1002, 1001)
+        self.assertEqual((await dating_db.get_pending_like(1001))["dating_video_id"], "user_video")
+        self.assertTrue(await dating_db.add_like(1001, 1002))
+        self.assertEqual((await dating_db.get_matches(1001))[0]["dating_video_id"], "user_video")
+        self.assertTrue(await dating_db.pin_onboarding_profile(0, 1002))
+        self.assertEqual((await dating_db.get_onboarding_pins())[0]["dating_video_id"], "user_video")
+
+        managed_id = await dating_db.save_profile(
+            None, "Демо", 20, "female", "male", None,
+            dating_video_id="managed_video", managed_by=1001,
+        )
+        profile = await dating_db.get_profile(managed_id)
+        self.assertEqual(profile["moderation"], dating_db.MOD_APPROVED)
+        self.assertEqual(profile["dating_video_id"], "managed_video")
+        self.assertTrue(await dating_db.set_managed_profile_active(managed_id, False))
+        self.assertTrue(await dating_db.set_managed_profile_active(managed_id, True))
+        await dating_db.replace_profile_media(1002, dating_photo_id="replacement_photo")
+        self.assertIsNone((await dating_db.get_profile(1002))["dating_video_id"])
+
     async def test_photo_survives_restart_and_works_in_dating_sections(self):
         await dating_db.replace_profile_media(1002, dating_photo_id="photo")
         await dating_db.init_dating_db()
@@ -107,6 +141,54 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
         await dating_db.record_circle_source(1002,'native','registration','attempt','female')
         await dating_db.record_circle_source(1002,'native','registration','confirmed','female')
         self.assertEqual({x['stage'] for x in await dating_db.circle_source_stats()}, {'attempt','confirmed'})
+
+    async def test_managed_profile_ratings_are_separate_and_atomic(self):
+        actor = await dating_db.save_profile(
+            None, "Персонаж", 25, "male", "female", None,
+            dating_photo_id="managed_photo", managed_by=1001,
+        )
+        self.assertTrue(dating_db.is_managed_profile_id(actor))
+        self.assertIsNone((await dating_db.get_profile(actor))["username"])
+        self.assertEqual((await dating_db.get_profile(1001))["name"], "Тест")
+        self.assertEqual((await dating_db.next_candidate(actor, real_only=True))["user_id"], 1002)
+
+        await dating_db.add_like(1002, actor)
+        self.assertEqual((await dating_db.get_pending_like(actor, real_only=True))["user_id"], 1002)
+        self.assertIsNone(await dating_db.rate_from_managed_profile(actor, 1002, like=True, incoming=False))
+        results = await asyncio.gather(*(
+            dating_db.rate_from_managed_profile(actor, 1002, like=True, incoming=True)
+            for _ in range(2)
+        ))
+        self.assertCountEqual(results, [True, None])
+        self.assertEqual(await dating_db.matches_count(actor), 1)
+        self.assertEqual(await dating_db.matches_count(1001), 0)
+
+    async def test_delete_managed_profile_requires_matching_revision(self):
+        actor = await dating_db.save_profile(
+            None, "Персонаж", 25, "male", "any", None,
+            dating_photo_id="managed_photo", managed_by=1001,
+        )
+        before = await dating_db.get_profile(actor)
+        await dating_db.save_profile(
+            actor, "Другой ник", 25, "male", "any", None,
+            dating_photo_id="managed_photo", managed_by=1001,
+        )
+        self.assertFalse(await dating_db.delete_managed_profile(actor, before["moderation_revision"]))
+        real = await dating_db.get_profile(1001)
+        self.assertFalse(await dating_db.delete_managed_profile(1001, real["moderation_revision"]))
+        await dating_db.add_like(1002, actor)
+        await dating_db.rate_from_managed_profile(actor, 1002, like=True, incoming=True)
+        await dating_db.pin_onboarding_profile(0, actor)
+
+        current = await dating_db.get_profile(actor)
+        self.assertTrue(await dating_db.delete_managed_profile(actor, current["moderation_revision"]))
+        self.assertIsNone(await dating_db.get_profile(actor))
+        self.assertEqual(await dating_db.matches_count(1002), 0)
+        self.assertEqual(await dating_db.get_onboarding_pins(), [])
+        await dating_db.mark_seen(1002, actor, "like")
+        await dating_db.add_like(1002, actor)
+        self.assertIsNone(await dating_db.was_seen(1002, actor))
+        self.assertEqual(await dating_db.likes_given_count(1002), 0)
 
     async def test_separate_feed_incoming_and_matches(self):
         await db.get_or_create_user(1003, None)

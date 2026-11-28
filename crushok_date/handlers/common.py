@@ -36,8 +36,8 @@ ARROW_EMOJI = get_premium_emoji(getattr(config, 'icon_emoji_arrow', ''), "👉")
 # Приветствие для новичка — сразу ведёт в мастер анкеты
 WELCOME_NEW = (
     f"<b>{WELCOME_EMOJI} Привет, {{name}}!</b>\n\n"
-    f"Здесь можно создать анкету <b>с фото или кружком</b>.\n\n"
-    f"<i>{USER_EMOJI} Добавь фото или запиши короткое круглое видео</i>\n"
+    f"Здесь можно создать анкету <b>с фото, видео или кружком</b>.\n\n"
+    f"<i>{USER_EMOJI} Добавь фото, видео из галереи или кружок</i>\n"
     f"<i>{COIN_EMOJI} Смотришь такие же живые анкеты других</i>\n"
     f"<i>{HEART_EMOJI} Ставишь ❤️ — при взаимной симпатии бот даст контакт</i>\n\n"
     f"<b>Вот как выглядят анкеты {ARROW_EMOJI}</b>"
@@ -59,6 +59,8 @@ async def _greet(message: Message, state: FSMContext, bot: Bot) -> None:
     """Общая логика приветствия: новичка ведём в анкету, остальных — в меню."""
     await state.clear()
     user_id = message.from_user.id
+    if message.chat.type == "private":
+        await dating_db.set_bot_blocked(user_id, False)
     name = html.escape(message.from_user.first_name or "друг")
 
     profile = await dating_db.get_profile(user_id)
@@ -133,7 +135,7 @@ async def cmd_help(message: Message) -> None:
         "1️⃣ Смотреть анкеты — новые анкеты с фото или кружками.\n"
         "   ❤️ — нравится, 👎 — дальше, 💤 — закончить, ⚠️ — жалоба.\n"
         "   Можно просто написать текст — он уйдёт вместе с лайком.\n\n"
-        "2️⃣ Моя анкета — посмотреть и изменить свою, заменить фото или кружок.\n"
+        "2️⃣ Моя анкета — посмотреть и изменить свою, заменить фото, видео или кружок.\n"
         "3️⃣ Меня оценили — входящие лайки.\n"
         "4️⃣ Взаимные симпатии — взаимные лайки и контакты.\n"
         "⭐ Премиум — безлимит анкет, буст и другие плюшки.\n"

@@ -7,12 +7,16 @@ dating_db.py — база анкет с фото или кружком, оцен
 Инициализация вызывается из main.py сразу после db.init_db().
 """
 
+import hashlib
 import logging
+import secrets
 import time
 
 import aiosqlite
 
 from config import config
+from db import MANAGED_PROFILE_ID_CEILING
+from validators import split_bio_links
 
 logger = logging.getLogger(__name__)
 
@@ -21,6 +25,12 @@ logger = logging.getLogger(__name__)
 # ==========================================================================
 
 DATING_SCHEMA = """
+CREATE TABLE IF NOT EXISTS vipmail_reveals (
+    user_id INTEGER NOT NULL,
+    message_id INTEGER NOT NULL,
+    PRIMARY KEY (user_id, message_id)
+);
+
 -- Кого пользователь уже видел в ленте знакомств (лайк / дизлайк / скип)
 CREATE TABLE IF NOT EXISTS dating_seen (
     viewer_id   INTEGER NOT NULL,
@@ -105,19 +115,23 @@ CREATE TABLE IF NOT EXISTS onboarding_pins (
     bio            TEXT,
     video_note_id  TEXT,
     dating_photo_id TEXT,
+    dating_video_id TEXT,
     pinned_at      INTEGER NOT NULL
 );
 """
 
 # Колонки, которые дополняют существующую таблицу users
 USER_COLUMNS = [
+    ("managed_by", "ALTER TABLE users ADD COLUMN managed_by INTEGER"),
     ("city", "ALTER TABLE users ADD COLUMN city TEXT"),
     ("looking_for", "ALTER TABLE users ADD COLUMN looking_for TEXT DEFAULT 'any'"),
     ("video_note_id", "ALTER TABLE users ADD COLUMN video_note_id TEXT"),
     ("dating_photo_id", "ALTER TABLE users ADD COLUMN dating_photo_id TEXT"),
+    ("dating_video_id", "ALTER TABLE users ADD COLUMN dating_video_id TEXT"),
     ("is_active", "ALTER TABLE users ADD COLUMN is_active INTEGER NOT NULL DEFAULT 1"),
     ("anketa_done", "ALTER TABLE users ADD COLUMN anketa_done INTEGER NOT NULL DEFAULT 0"),
     ("last_active", "ALTER TABLE users ADD COLUMN last_active INTEGER"),
+    ("bot_blocked", "ALTER TABLE users ADD COLUMN bot_blocked INTEGER NOT NULL DEFAULT 0"),
     # Статус модерации: pending / approved / rejected.
     # Для уже существующих анкет ставим approved, чтобы миграция не отправила
     # всю базу в очередь на проверку.
@@ -155,7 +169,8 @@ async def init_dating_db() -> None:
         await conn.executescript(DATING_SCHEMA)
         await conn.execute(ONBOARDING_PINS_SCHEMA)
         cur = await conn.execute("PRAGMA table_info(onboarding_pins)")
-        if "dating_photo_id" not in {row[1] for row in await cur.fetchall()}:
+        pin_columns = {row[1] for row in await cur.fetchall()}
+        if "dating_photo_id" not in pin_columns:
             await conn.execute("BEGIN")
             await conn.execute("ALTER TABLE onboarding_pins RENAME TO onboarding_pins_legacy")
             await conn.execute(ONBOARDING_PINS_SCHEMA)
@@ -168,6 +183,8 @@ async def init_dating_db() -> None:
                 """
             )
             await conn.execute("DROP TABLE onboarding_pins_legacy")
+        elif "dating_video_id" not in pin_columns:
+            await conn.execute("ALTER TABLE onboarding_pins ADD COLUMN dating_video_id TEXT")
 
         cur = await conn.execute("PRAGMA table_info(dating_matches)")
         existing_match = {row[1] for row in await cur.fetchall()}
@@ -194,7 +211,7 @@ async def init_dating_db() -> None:
 
         await conn.execute("CREATE INDEX IF NOT EXISTS idx_users_dating_feed ON users(gender, is_active, anketa_done, banned)")
         await conn.execute(
-            "UPDATE users SET anketa_done = 0 WHERE video_note_id IS NULL AND dating_photo_id IS NULL"
+            "UPDATE users SET anketa_done = 0 WHERE video_note_id IS NULL AND dating_photo_id IS NULL AND dating_video_id IS NULL"
         )
         await conn.commit()
 
@@ -205,11 +222,27 @@ async def init_dating_db() -> None:
 # АНКЕТА
 # ==========================================================================
 
-PROFILE_FIELDS = ("name", "age", "gender", "looking_for", "city", "bio", "video_note_id", "dating_photo_id")
+PROFILE_FIELDS = ("name", "age", "gender", "looking_for", "city", "bio", "video_note_id", "dating_photo_id", "dating_video_id")
+
+
+def is_managed_profile_id(user_id: int | None) -> bool:
+    return user_id is not None and user_id <= MANAGED_PROFILE_ID_CEILING
+
+
+async def _lock_managed_target(conn: aiosqlite.Connection, user_id: int) -> bool:
+    """Не даёт старой карточке записать реакцию одновременно с удалением анкеты."""
+    if not is_managed_profile_id(user_id):
+        return True
+    await conn.execute("BEGIN IMMEDIATE")
+    cur = await conn.execute(
+        "SELECT 1 FROM users WHERE user_id = ? AND managed_by IS NOT NULL",
+        (user_id,),
+    )
+    return await cur.fetchone() is not None
 
 
 def has_profile_media(profile: dict | None) -> bool:
-    return bool(profile and (profile.get("video_note_id") or profile.get("dating_photo_id")))
+    return bool(profile and (profile.get("video_note_id") or profile.get("dating_photo_id") or profile.get("dating_video_id")))
 
 
 async def get_profile(user_id: int) -> dict | None:
@@ -219,9 +252,9 @@ async def get_profile(user_id: int) -> dict | None:
         cur = await conn.execute(
             """
             SELECT user_id, username, name, age, gender, looking_for, city, bio,
-                   video_note_id, dating_photo_id, is_active, anketa_done, banned, priority,
+                   video_note_id, dating_photo_id, dating_video_id, is_active, anketa_done, banned, priority, managed_by,
                    COALESCE(premium_until, 0) AS premium_until,
-                   COALESCE(moderation, 'approved') AS moderation, reject_reason
+                   COALESCE(moderation, 'approved') AS moderation, reject_reason, moderation_revision
             FROM users WHERE user_id = ?
             """,
             (user_id,),
@@ -231,7 +264,7 @@ async def get_profile(user_id: int) -> dict | None:
 
 
 async def save_profile(
-    user_id: int,
+    user_id: int | None,
     name: str,
     age: int,
     gender: str,
@@ -240,7 +273,9 @@ async def save_profile(
     video_note_id: str | None = None,
     *,
     dating_photo_id: str | None = None,
-) -> None:
+    dating_video_id: str | None = None,
+    managed_by: int | None = None,
+) -> int | None:
     """Сохраняет анкету целиком и отправляет её на модерацию.
 
     Анкета сразу помечается pending: в ленту она попадёт только после того,
@@ -250,27 +285,79 @@ async def save_profile(
     Города в анкете сейчас нет. Колонка city оставлена (и очищается при
     сохранении), чтобы вернуть город без миграции базы.
     """
-    if bool(video_note_id) == bool(dating_photo_id):
-        raise ValueError("У анкеты должен быть один кружок или одно фото")
-    status = MOD_PENDING if config.moderation_enabled else MOD_APPROVED
+    if sum(bool(file_id) for file_id in (video_note_id, dating_photo_id, dating_video_id)) != 1:
+        raise ValueError("У анкеты должно быть одно вложение: фото, видео или кружок")
+    if user_id is None and managed_by is None:
+        raise ValueError("Для обычной анкеты нужен ID пользователя")
+    status = MOD_PENDING if config.moderation_enabled and managed_by is None else MOD_APPROVED
 
     async with aiosqlite.connect(config.db_path) as conn:
-        await conn.execute(
+        if user_id is None:
+            while True:
+                user_id = MANAGED_PROFILE_ID_CEILING - secrets.randbelow(10**12)
+                inserted = await conn.execute(
+                    "INSERT INTO users (user_id, is_seed, created_at, managed_by) "
+                    "VALUES (?, 1, ?, ?) ON CONFLICT(user_id) DO NOTHING",
+                    (user_id, int(time.time()), managed_by),
+                )
+                if inserted.rowcount:
+                    break
+
+        cur = await conn.execute(
             """
             UPDATE users
                SET name = ?, age = ?, gender = ?, looking_for = ?, city = NULL,
-                   bio = ?, video_note_id = ?, dating_photo_id = ?, anketa_done = 1, is_active = 1,
+                   bio = ?, video_note_id = ?, dating_photo_id = ?, dating_video_id = ?, anketa_done = 1,
+                   is_active = CASE WHEN managed_by IS NULL THEN 1 ELSE is_active END,
                    last_active = ?, moderation = ?, moderated_at = NULL,
                    moderation_revision = moderation_revision + 1,
                    reject_reason = NULL
-             WHERE user_id = ?
+             WHERE user_id = ? AND (managed_by IS NOT NULL) = ?
             """,
             (
-                name, age, gender, looking_for, bio, video_note_id, dating_photo_id,
-                int(time.time()), status, user_id,
+                name, age, gender, looking_for, bio, video_note_id, dating_photo_id, dating_video_id,
+                int(time.time()), status, user_id, managed_by is not None,
             ),
         )
         await conn.commit()
+        return user_id if cur.rowcount else None
+
+
+async def list_managed_profiles(limit: int, offset: int) -> list[dict]:
+    """Равномерно перемешивает типы медиа и сохраняет порядок между страницами."""
+    async with aiosqlite.connect(config.db_path) as conn:
+        conn.row_factory = aiosqlite.Row
+        cur = await conn.execute(
+            """
+            WITH media AS (
+                SELECT user_id, name, age, is_active, banned,
+                       (video_note_id IS NOT NULL OR dating_video_id IS NOT NULL) AS motion
+                FROM users WHERE managed_by IS NOT NULL AND anketa_done = 1
+            ),
+            ranked AS (
+                SELECT *, ROW_NUMBER() OVER (PARTITION BY motion ORDER BY user_id) AS position,
+                          COUNT(*) OVER (PARTITION BY motion) AS group_size
+                FROM media
+            )
+            SELECT user_id, name, age, is_active, banned
+            FROM ranked
+            ORDER BY (position - 0.5) / group_size, user_id
+            LIMIT ? OFFSET ?
+            """,
+            (limit, offset),
+        )
+        return [dict(row) for row in await cur.fetchall()]
+
+
+async def set_managed_profile_active(user_id: int, active: bool) -> bool:
+    async with aiosqlite.connect(config.db_path) as conn:
+        cur = await conn.execute(
+            "UPDATE users SET is_active = ? WHERE user_id = ? AND managed_by IS NOT NULL "
+            "AND anketa_done = 1 AND banned = 0 AND (video_note_id IS NOT NULL OR dating_photo_id IS NOT NULL OR dating_video_id IS NOT NULL)",
+            (active, user_id),
+        )
+        await conn.commit()
+        return bool(cur.rowcount)
 
 
 async def update_field(user_id: int, field: str, value) -> None:
@@ -282,6 +369,32 @@ async def update_field(user_id: int, field: str, value) -> None:
             f"UPDATE users SET {field} = ? WHERE user_id = ?", (value, user_id)
         )
         await conn.commit()
+
+
+async def update_profile_bio(user_id: int, bio: str | None) -> bool:
+    """Сохраняет описание с проверкой подписки и обновляет очередь модерации."""
+    async with aiosqlite.connect(config.db_path) as conn:
+        cur = await conn.execute(
+            """
+            UPDATE users
+               SET bio = :bio,
+                   moderation = CASE WHEN :moderate THEN 'pending' ELSE moderation END,
+                   moderation_revision = moderation_revision + :moderate,
+                   moderated_at = CASE WHEN :moderate THEN NULL ELSE moderated_at END,
+                   reject_reason = CASE WHEN :moderate THEN NULL ELSE reject_reason END,
+                   is_active = CASE WHEN :moderate AND moderation = 'rejected' THEN 1 ELSE is_active END
+             WHERE user_id = :user_id AND anketa_done = 1 AND banned = 0 AND managed_by IS NULL
+               AND (:has_links = 0 OR premium_until > CAST(strftime('%s', 'now') AS INTEGER))
+            """,
+            {
+                "bio": bio,
+                "moderate": int(config.moderation_enabled),
+                "user_id": user_id,
+                "has_links": len(split_bio_links(bio or "")) > 1,
+            },
+        )
+        await conn.commit()
+        return bool(cur.rowcount)
 
 
 async def reset_reactions(user_id: int) -> dict:
@@ -301,34 +414,57 @@ async def reset_reactions(user_id: int) -> dict:
     сброшено, а не просто сказать «готово».
     """
     async with aiosqlite.connect(config.db_path) as conn:
-        stats: dict[str, int] = {}
-
-        cur = await conn.execute(
-            "DELETE FROM dating_seen WHERE viewer_id = ? OR target_id = ?",
-            (user_id, user_id),
-        )
-        stats["seen"] = cur.rowcount or 0
-
-        cur = await conn.execute(
-            "DELETE FROM dating_likes WHERE from_id = ? OR to_id = ?",
-            (user_id, user_id),
-        )
-        stats["likes"] = cur.rowcount or 0
-
-        cur = await conn.execute(
-            "DELETE FROM dating_messages WHERE from_id = ? OR to_id = ?",
-            (user_id, user_id),
-        )
-
-        cur = await conn.execute(
-            "DELETE FROM dating_matches WHERE a_id = ? OR b_id = ?",
-            (user_id, user_id),
-        )
-        stats["matches"] = cur.rowcount or 0
-
+        stats = await _delete_profile_reactions(conn, user_id)
         await conn.commit()
-
         return stats
+
+
+async def _delete_profile_reactions(conn: aiosqlite.Connection, user_id: int) -> dict:
+    stats: dict[str, int] = {}
+
+    cur = await conn.execute(
+        "DELETE FROM dating_seen WHERE viewer_id = ? OR target_id = ?",
+        (user_id, user_id),
+    )
+    stats["seen"] = cur.rowcount or 0
+
+    cur = await conn.execute(
+        "DELETE FROM dating_likes WHERE from_id = ? OR to_id = ?",
+        (user_id, user_id),
+    )
+    stats["likes"] = cur.rowcount or 0
+
+    cur = await conn.execute(
+        "DELETE FROM dating_messages WHERE from_id = ? OR to_id = ?",
+        (user_id, user_id),
+    )
+
+    cur = await conn.execute(
+        "DELETE FROM dating_matches WHERE a_id = ? OR b_id = ?",
+        (user_id, user_id),
+    )
+    stats["matches"] = cur.rowcount or 0
+    return stats
+
+
+async def delete_managed_profile(user_id: int, revision: int) -> bool:
+    """Удаляет выбранную версию анкеты бота и её данные знакомств."""
+    async with aiosqlite.connect(config.db_path) as conn:
+        cur = await conn.execute(
+            "DELETE FROM users WHERE user_id = ? AND managed_by IS NOT NULL AND moderation_revision = ?",
+            (user_id, revision),
+        )
+        if not cur.rowcount:
+            return False
+
+        await _delete_profile_reactions(conn, user_id)
+        await conn.execute(
+            "DELETE FROM dating_complaints WHERE from_id = ? OR to_id = ?", (user_id, user_id)
+        )
+        await conn.execute("DELETE FROM onboarding_pins WHERE source_user_id = ?", (user_id,))
+        await conn.execute("DELETE FROM top_awards WHERE user_id = ?", (user_id,))
+        await conn.commit()
+        return True
 
 
 async def set_circle(user_id: int, video_note_id: str) -> None:
@@ -341,21 +477,22 @@ async def replace_circle(user_id: int, file_id: str) -> None:
 
 
 async def replace_profile_media(
-    user_id: int, *, video_note_id: str | None = None, dating_photo_id: str | None = None
+    user_id: int, *, video_note_id: str | None = None, dating_photo_id: str | None = None,
+    dating_video_id: str | None = None,
 ) -> bool:
-    if bool(video_note_id) == bool(dating_photo_id):
-        raise ValueError("У анкеты должен быть один кружок или одно фото")
+    if sum(bool(file_id) for file_id in (video_note_id, dating_photo_id, dating_video_id)) != 1:
+        raise ValueError("У анкеты должно быть одно вложение: фото, видео или кружок")
     status = MOD_PENDING if config.moderation_enabled else MOD_APPROVED
     async with aiosqlite.connect(config.db_path) as conn:
         cur = await conn.execute(
             """
-            UPDATE users SET video_note_id = ?, dating_photo_id = ?,
+            UPDATE users SET video_note_id = ?, dating_photo_id = ?, dating_video_id = ?,
                              is_active = CASE WHEN moderation = ? THEN 1 ELSE is_active END,
                              moderation = ?, moderated_at = NULL, reject_reason = NULL,
                              moderation_revision = moderation_revision + 1
             WHERE user_id = ? AND anketa_done = 1
             """,
-            (video_note_id, dating_photo_id, MOD_REJECTED, status, user_id),
+            (video_note_id, dating_photo_id, dating_video_id, MOD_REJECTED, status, user_id),
         )
         await conn.commit()
         return bool(cur.rowcount)
@@ -365,7 +502,7 @@ async def clear_profile_media(user_id: int) -> None:
     async with aiosqlite.connect(config.db_path) as conn:
         await conn.execute(
             """
-            UPDATE users SET video_note_id = NULL, dating_photo_id = NULL,
+            UPDATE users SET video_note_id = NULL, dating_photo_id = NULL, dating_video_id = NULL,
                              anketa_done = 0, is_active = 0
             WHERE user_id = ?
             """,
@@ -416,7 +553,7 @@ async def delete_profile(user_id: int) -> None:
             """
             UPDATE users
                SET name = NULL, age = NULL, gender = NULL, looking_for = 'any',
-                   city = NULL, bio = NULL, video_note_id = NULL, dating_photo_id = NULL,
+                   city = NULL, bio = NULL, video_note_id = NULL, dating_photo_id = NULL, dating_video_id = NULL,
                    anketa_done = 0, is_active = 0
              WHERE user_id = ?
             """,
@@ -436,11 +573,72 @@ async def touch(user_id: int) -> None:
         await conn.commit()
 
 
+async def male_broadcast_recipient_ids() -> list[int]:
+    """Все парни, доступные для рассылки."""
+    async with aiosqlite.connect(config.db_path) as conn:
+        cur = await conn.execute(
+            """
+            SELECT user_id FROM users
+            WHERE user_id > 0 AND is_seed = 0 AND managed_by IS NULL
+              AND gender = 'male' AND banned = 0 AND bot_blocked = 0
+            ORDER BY user_id
+            """
+        )
+        return [row[0] for row in await cur.fetchall()]
+
+
+async def set_bot_blocked(user_id: int, blocked: bool) -> None:
+    async with aiosqlite.connect(config.db_path) as conn:
+        await conn.execute(
+            "UPDATE users SET bot_blocked = ? WHERE user_id = ? AND bot_blocked != ?",
+            (blocked, user_id, blocked),
+        )
+        await conn.commit()
+
+
+async def vipmail_access(user_id: int, message_id: int) -> tuple[int, bool]:
+    """Возвращает срок Premium и статус открытия рассылки одним запросом."""
+    async with aiosqlite.connect(config.db_path) as conn:
+        cur = await conn.execute(
+            """
+            SELECT COALESCE(u.premium_until, 0), r.message_id IS NOT NULL
+              FROM users u
+              LEFT JOIN vipmail_reveals r ON r.user_id = u.user_id AND r.message_id = ?
+             WHERE u.user_id = ?
+            """,
+            (message_id, user_id),
+        )
+        row = await cur.fetchone()
+        return (row[0], bool(row[1])) if row else (0, False)
+
+
+async def claim_vipmail_reveal(user_id: int, message_id: int) -> bool:
+    async with aiosqlite.connect(config.db_path) as conn:
+        cur = await conn.execute(
+            "INSERT INTO vipmail_reveals (user_id, message_id) VALUES (?, ?) "
+            "ON CONFLICT(user_id, message_id) DO NOTHING",
+            (user_id, message_id),
+        )
+        await conn.commit()
+        return bool(cur.rowcount)
+
+
+async def release_vipmail_reveal(user_id: int, message_id: int) -> None:
+    async with aiosqlite.connect(config.db_path) as conn:
+        await conn.execute(
+            "DELETE FROM vipmail_reveals WHERE user_id = ? AND message_id = ?", (user_id, message_id),
+        )
+        await conn.commit()
+
+
 # ==========================================================================
 # ЛЕНТА АНКЕТ
 # ==========================================================================
 
-async def next_candidate(viewer_id: int, excluded: tuple[int, ...] = ()) -> dict | None:
+async def next_candidate(
+    viewer_id: int, excluded: tuple[int, ...] = (), *,
+    real_only: bool = False, managed_motion_only: bool = False,
+) -> dict | None:
     """Следующая подходящая анкета для просмотра.
 
     Правила подбора:
@@ -449,25 +647,34 @@ async def next_candidate(viewer_id: int, excluded: tuple[int, ...] = ()) -> dict
       * пол зрителя подходит под «кого ищет» кандидат;
       * анкету ещё не оценивали; входящие лайки и симпатии — отдельно;
       * порядок: закреплённые → активный буст (позже включён - выше) →
-        все остальные случайно.
+        все остальные в отдельном случайном порядке для каждого зрителя.
 
     Премиум сам по себе в ленте не поднимает: подписка даёт бесплатный буст
     раз в сутки, а поднимает именно буст.
     """
     exclude_sql = " AND u.user_id NOT IN (" + ",".join("?" for _ in excluded) + ")" if excluded else ""
+    viewer_key = viewer_id.to_bytes(8, "big", signed=True)
+
+    def viewer_order(candidate_id: int) -> bytes:
+        candidate_key = candidate_id.to_bytes(8, "big", signed=True)
+        return hashlib.blake2b(candidate_key, key=viewer_key, digest_size=8).digest()
+
     async with aiosqlite.connect(config.db_path) as conn:
         conn.row_factory = aiosqlite.Row
+        await conn.create_function("viewer_order", 1, viewer_order, deterministic=True)
         cur = await conn.execute(
             """
             SELECT u.user_id, u.username, u.name, u.age, u.gender, u.looking_for,
-                   u.city, u.bio, u.video_note_id, u.dating_photo_id, u.priority, u.premium_until,
+                   u.city, u.bio, u.video_note_id, u.dating_photo_id, u.dating_video_id, u.priority, u.premium_until,
                    u.boost_until
               FROM users u JOIN users v ON v.user_id = ?
              WHERE u.user_id != v.user_id
+               AND (? = 0 OR (u.user_id > 0 AND u.is_seed = 0 AND u.managed_by IS NULL))
+               AND (? = 0 OR (u.managed_by IS NOT NULL AND (u.video_note_id IS NOT NULL OR u.dating_video_id IS NOT NULL)))
                AND u.banned = 0
                AND u.is_active = 1
                AND u.anketa_done = 1
-               AND (u.video_note_id IS NOT NULL OR u.dating_photo_id IS NOT NULL)
+               AND (u.video_note_id IS NOT NULL OR u.dating_photo_id IS NOT NULL OR u.dating_video_id IS NOT NULL)
                AND u.name IS NOT NULL
                AND COALESCE(u.moderation, 'approved') = 'approved'
                AND (COALESCE(v.looking_for, 'any') = 'any' OR u.gender = v.looking_for)
@@ -483,21 +690,15 @@ async def next_candidate(viewer_id: int, excluded: tuple[int, ...] = ()) -> dict
                                 WHERE m.a_id = MIN(v.user_id, u.user_id)
                                   AND m.b_id = MAX(v.user_id, u.user_id))
              """ + exclude_sql + """
-             -- ВАЖНО: strftime возвращает текст, а boost_until - число.
-             -- Без CAST сравнение в SQLite всегда ложно, и приоритет
-             -- молча перестаёт работать.
              ORDER BY u.priority DESC,
-                      -- активный буст поднимает анкету в начало ленты
                       (COALESCE(u.boost_until, 0) > CAST(strftime('%s', 'now') AS INTEGER)) DESC,
-                      -- среди забустивших: кто включил позже, тот выше
                       CASE WHEN COALESCE(u.boost_until, 0) > CAST(strftime('%s', 'now') AS INTEGER)
                            THEN COALESCE(u.boost_started_at, 0) ELSE 0 END DESC,
-                      -- все остальные - в случайном порядке, без привилегий
-                      RANDOM()
+                      viewer_order(u.user_id), u.user_id
              LIMIT 1
             """,
             (
-                viewer_id, viewer_id, *excluded,
+                viewer_id, real_only, managed_motion_only, viewer_id, *excluded,
             ),
         )
         row = await cur.fetchone()
@@ -507,6 +708,8 @@ async def next_candidate(viewer_id: int, excluded: tuple[int, ...] = ()) -> dict
 async def mark_seen(viewer_id: int, target_id: int, action: str = "skip") -> None:
     """Запоминает, что зритель уже видел эту анкету."""
     async with aiosqlite.connect(config.db_path) as conn:
+        if not await _lock_managed_target(conn, target_id):
+            return
         await conn.execute(
             """
             INSERT INTO dating_seen (viewer_id, target_id, action, created_at)
@@ -546,7 +749,7 @@ async def candidates_left(viewer_id: int) -> int:
             SELECT COUNT(*) FROM users u JOIN users v ON v.user_id = ?
              WHERE u.user_id != v.user_id
                AND u.banned = 0 AND u.is_active = 1 AND u.anketa_done = 1
-               AND (u.video_note_id IS NOT NULL OR u.dating_photo_id IS NOT NULL) AND u.name IS NOT NULL
+               AND (u.video_note_id IS NOT NULL OR u.dating_photo_id IS NOT NULL OR u.dating_video_id IS NOT NULL) AND u.name IS NOT NULL
                AND COALESCE(u.moderation, 'approved') = 'approved'
                AND (COALESCE(v.looking_for, 'any') = 'any' OR u.gender = v.looking_for)
                AND (u.looking_for IS NULL OR u.looking_for = 'any' OR u.looking_for = COALESCE(v.gender, 'any'))
@@ -569,41 +772,99 @@ async def candidates_left(viewer_id: int) -> int:
 # ЛАЙКИ И ВЗАИМНЫЕ СИМПАТИИ
 # ==========================================================================
 
+async def _add_like(conn: aiosqlite.Connection, from_id: int, to_id: int, message: str | None) -> bool:
+    now = int(time.time())
+    await conn.execute(
+        """
+        INSERT INTO dating_likes (from_id, to_id, message, seen, created_at)
+        VALUES (?, ?, ?, 0, ?)
+        ON CONFLICT(from_id, to_id) DO UPDATE SET
+            message = COALESCE(excluded.message, dating_likes.message),
+            created_at = excluded.created_at
+        """,
+        (from_id, to_id, message, now),
+    )
+
+    cur = await conn.execute(
+        "SELECT 1 FROM dating_likes WHERE from_id = ? AND to_id = ?",
+        (to_id, from_id),
+    )
+    mutual = await cur.fetchone() is not None
+
+    if mutual:
+        a_id, b_id = sorted((from_id, to_id))
+        await conn.execute(
+            "INSERT OR IGNORE INTO dating_matches (a_id, b_id, created_at) "
+            "VALUES (?, ?, ?)",
+            (a_id, b_id, now),
+        )
+        # Взаимный лайк больше не «входящий» — прятать его в очереди незачем
+        await conn.execute(
+            "UPDATE dating_likes SET seen = 1 "
+            "WHERE (from_id = ? AND to_id = ?) OR (from_id = ? AND to_id = ?)",
+            (from_id, to_id, to_id, from_id),
+        )
+
+    return mutual
+
+
 async def add_like(from_id: int, to_id: int, message: str | None = None) -> bool:
     """Ставит лайк. Возвращает True, если получилась взаимная симпатия."""
-    now = int(time.time())
     async with aiosqlite.connect(config.db_path) as conn:
-        await conn.execute(
-            """
-            INSERT INTO dating_likes (from_id, to_id, message, seen, created_at)
-            VALUES (?, ?, ?, 0, ?)
-            ON CONFLICT(from_id, to_id) DO UPDATE SET
-                message = COALESCE(excluded.message, dating_likes.message),
-                created_at = excluded.created_at
-            """,
-            (from_id, to_id, message, now),
-        )
+        if not await _lock_managed_target(conn, to_id):
+            return False
+        mutual = await _add_like(conn, from_id, to_id, message)
+        await conn.commit()
+        return mutual
 
+
+async def rate_from_managed_profile(
+    actor_id: int, target_id: int, *, like: bool, incoming: bool
+) -> bool | None:
+    """Записывает оценку и взаимность. None означает, что карточка устарела."""
+    async with aiosqlite.connect(config.db_path) as conn:
+        await conn.execute("BEGIN IMMEDIATE")
         cur = await conn.execute(
-            "SELECT 1 FROM dating_likes WHERE from_id = ? AND to_id = ?",
-            (to_id, from_id),
+            """
+            SELECT 1
+            FROM users actor JOIN users target ON target.user_id = ?
+            LEFT JOIN dating_likes incoming_like
+              ON incoming_like.from_id = target.user_id AND incoming_like.to_id = actor.user_id
+            WHERE actor.user_id = ? AND actor.managed_by IS NOT NULL
+              AND actor.anketa_done = 1 AND actor.is_active = 1 AND actor.banned = 0
+              AND target.user_id > 0 AND target.is_seed = 0
+              AND target.anketa_done = 1 AND target.is_active = 1 AND target.banned = 0
+              AND (target.video_note_id IS NOT NULL OR target.dating_photo_id IS NOT NULL OR target.dating_video_id IS NOT NULL)
+              AND COALESCE(target.moderation, 'approved') = 'approved'
+              AND (
+                  (? = 1 AND incoming_like.seen = 0)
+                  OR (? = 0 AND incoming_like.from_id IS NULL
+                      AND (COALESCE(actor.looking_for, 'any') = 'any' OR target.gender = actor.looking_for)
+                      AND (COALESCE(target.looking_for, 'any') = 'any' OR actor.gender = target.looking_for))
+              )
+              AND NOT EXISTS (SELECT 1 FROM dating_seen
+                              WHERE viewer_id = actor.user_id AND target_id = target.user_id)
+              AND NOT EXISTS (SELECT 1 FROM dating_likes
+                              WHERE from_id = actor.user_id AND to_id = target.user_id)
+              AND NOT EXISTS (SELECT 1 FROM dating_matches
+                              WHERE a_id = MIN(actor.user_id, target.user_id)
+                                AND b_id = MAX(actor.user_id, target.user_id))
+            """,
+            (target_id, actor_id, incoming, incoming),
         )
-        mutual = await cur.fetchone() is not None
+        if await cur.fetchone() is None:
+            return None
 
-        if mutual:
-            a_id, b_id = sorted((from_id, to_id))
+        await conn.execute(
+            "INSERT INTO dating_seen (viewer_id, target_id, action, created_at) VALUES (?, ?, ?, ?)",
+            (actor_id, target_id, "like" if like else "dislike", int(time.time())),
+        )
+        if incoming:
             await conn.execute(
-                "INSERT OR IGNORE INTO dating_matches (a_id, b_id, created_at) "
-                "VALUES (?, ?, ?)",
-                (a_id, b_id, now),
+                "UPDATE dating_likes SET seen = 1 WHERE from_id = ? AND to_id = ?",
+                (target_id, actor_id),
             )
-            # Взаимный лайк больше не «входящий» — прятать его в очереди незачем
-            await conn.execute(
-                "UPDATE dating_likes SET seen = 1 "
-                "WHERE (from_id = ? AND to_id = ?) OR (from_id = ? AND to_id = ?)",
-                (from_id, to_id, to_id, from_id),
-            )
-
+        mutual = await _add_like(conn, actor_id, target_id, None) if like else False
         await conn.commit()
         return mutual
 
@@ -623,7 +884,9 @@ NOT_DECIDED = """
 """
 
 
-async def get_pending_like(user_id: int, excluded: tuple[int, ...] = ()) -> dict | None:
+async def get_pending_like(
+    user_id: int, excluded: tuple[int, ...] = (), *, real_only: bool = False
+) -> dict | None:
     """Самый старый непросмотренный входящий лайк вместе с анкетой автора."""
     exclude_sql = " AND u.user_id NOT IN (" + ",".join("?" for _ in excluded) + ")" if excluded else ""
     async with aiosqlite.connect(config.db_path) as conn:
@@ -631,20 +894,21 @@ async def get_pending_like(user_id: int, excluded: tuple[int, ...] = ()) -> dict
         cur = await conn.execute(
             """
             SELECT u.user_id, u.username, u.name, u.age, u.gender, u.city,
-                   u.bio, u.video_note_id, u.dating_photo_id, u.premium_until, l.message, l.created_at
+                   u.bio, u.video_note_id, u.dating_photo_id, u.dating_video_id, u.premium_until, l.message, l.created_at
               FROM dating_likes l
               JOIN users u ON u.user_id = l.from_id
              WHERE l.to_id = ?
                AND l.seen = 0
+               AND (? = 0 OR (u.user_id > 0 AND u.is_seed = 0))
                AND u.banned = 0 AND u.is_active = 1
                AND u.anketa_done = 1 AND u.name IS NOT NULL
-               AND (u.video_note_id IS NOT NULL OR u.dating_photo_id IS NOT NULL)
+               AND (u.video_note_id IS NOT NULL OR u.dating_photo_id IS NOT NULL OR u.dating_video_id IS NOT NULL)
                AND COALESCE(u.moderation, 'approved') = 'approved'
              """ + NOT_DECIDED + exclude_sql + """
              ORDER BY l.created_at ASC
              LIMIT 1
             """,
-            (user_id, *excluded),
+            (user_id, real_only, *excluded),
         )
         row = await cur.fetchone()
         return dict(row) if row else None
@@ -669,7 +933,7 @@ async def pending_likes_count(user_id: int) -> int:
               FROM dating_likes l
               JOIN users u ON u.user_id = l.from_id
              WHERE l.to_id = ? AND l.seen = 0 AND u.banned = 0 AND u.is_active = 1
-               AND u.anketa_done = 1 AND (u.video_note_id IS NOT NULL OR u.dating_photo_id IS NOT NULL) AND u.name IS NOT NULL
+               AND u.anketa_done = 1 AND (u.video_note_id IS NOT NULL OR u.dating_photo_id IS NOT NULL OR u.dating_video_id IS NOT NULL) AND u.name IS NOT NULL
                AND COALESCE(u.moderation, 'approved') = 'approved'
              """ + NOT_DECIDED + """
             """,
@@ -697,13 +961,14 @@ async def users_to_notify_about_likes(cooldown_hours: int) -> list[dict]:
               JOIN users u ON u.user_id = l.to_id
               JOIN users a ON a.user_id = l.from_id
              WHERE l.seen = 0
+               AND u.user_id > 0
                AND u.banned = 0
                AND u.anketa_done = 1
-               AND (u.video_note_id IS NOT NULL OR u.dating_photo_id IS NOT NULL)
+               AND (u.video_note_id IS NOT NULL OR u.dating_photo_id IS NOT NULL OR u.dating_video_id IS NOT NULL)
                AND COALESCE(u.likes_notified_at, 0) < ?
                AND a.banned = 0 AND a.is_active = 1
                AND a.anketa_done = 1 AND a.name IS NOT NULL
-               AND (a.video_note_id IS NOT NULL OR a.dating_photo_id IS NOT NULL)
+               AND (a.video_note_id IS NOT NULL OR a.dating_photo_id IS NOT NULL OR a.dating_video_id IS NOT NULL)
                AND COALESCE(a.moderation, 'approved') = 'approved'
              """ + NOT_DECIDED + """
              GROUP BY l.to_id
@@ -741,8 +1006,9 @@ async def users_for_teaser(cooldown_hours: int, inactive_hours: int) -> list[dic
                         OR (m.b_id = u.user_id AND m.seen_b = 0)) AS matches
               FROM users u
              WHERE u.banned = 0
+               AND u.user_id > 0
                AND u.anketa_done = 1
-               AND (u.video_note_id IS NOT NULL OR u.dating_photo_id IS NOT NULL)
+               AND (u.video_note_id IS NOT NULL OR u.dating_photo_id IS NOT NULL OR u.dating_video_id IS NOT NULL)
                AND COALESCE(u.teaser_notified_at, 0) < ?
                AND COALESCE(u.last_active, 0) < ?
                AND (
@@ -759,7 +1025,7 @@ async def users_for_teaser(cooldown_hours: int, inactive_hours: int) -> list[dic
                           AND c.banned = 0
                           AND c.is_active = 1
                           AND c.anketa_done = 1
-                          AND (c.video_note_id IS NOT NULL OR c.dating_photo_id IS NOT NULL)
+                          AND (c.video_note_id IS NOT NULL OR c.dating_photo_id IS NOT NULL OR c.dating_video_id IS NOT NULL)
                           AND COALESCE(c.moderation, 'approved') = 'approved'
                           AND (COALESCE(u.looking_for, 'any') = 'any'
                                OR c.gender = u.looking_for)
@@ -862,7 +1128,7 @@ async def get_matches(
         cur = await conn.execute(
             f"""
             SELECT u.user_id, u.username, u.name, u.age, u.gender, u.bio,
-                   u.city, u.bio, u.video_note_id, u.dating_photo_id, u.premium_until, m.created_at
+                   u.city, u.bio, u.video_note_id, u.dating_photo_id, u.dating_video_id, u.premium_until, m.created_at
               FROM dating_matches m
               JOIN users u
                 ON u.user_id = CASE WHEN m.a_id = ? THEN m.b_id ELSE m.a_id END
@@ -870,7 +1136,7 @@ async def get_matches(
              -- контакт того, кого выгнали, незачем
              WHERE (m.a_id = ? OR m.b_id = ?)
                AND u.banned = 0
-               AND (u.video_note_id IS NOT NULL OR u.dating_photo_id IS NOT NULL){unseen}
+               AND (u.video_note_id IS NOT NULL OR u.dating_photo_id IS NOT NULL OR u.dating_video_id IS NOT NULL){unseen}
              ORDER BY m.created_at DESC
              LIMIT ?
             """,
@@ -925,10 +1191,10 @@ async def moderation_queue(limit: int = 50) -> list[dict]:
         cur = await conn.execute(
             """
             SELECT user_id, username, name, age, gender, looking_for, bio,
-                   video_note_id, dating_photo_id, last_active, moderation_revision
+                   video_note_id, dating_photo_id, dating_video_id, last_active, moderation_revision
               FROM users
              WHERE anketa_done = 1
-               AND (video_note_id IS NOT NULL OR dating_photo_id IS NOT NULL)
+               AND (video_note_id IS NOT NULL OR dating_photo_id IS NOT NULL OR dating_video_id IS NOT NULL)
                AND COALESCE(moderation, 'approved') = ?
                AND banned = 0
              ORDER BY COALESCE(last_active, 0) ASC
@@ -944,7 +1210,7 @@ async def moderation_count() -> int:
     async with aiosqlite.connect(config.db_path) as conn:
         cur = await conn.execute(
             "SELECT COUNT(*) FROM users WHERE anketa_done = 1 "
-            "AND (video_note_id IS NOT NULL OR dating_photo_id IS NOT NULL) AND banned = 0 "
+            "AND (video_note_id IS NOT NULL OR dating_photo_id IS NOT NULL OR dating_video_id IS NOT NULL) AND banned = 0 "
             "AND COALESCE(moderation, 'approved') = ?",
             (MOD_PENDING,),
         )
@@ -1033,6 +1299,8 @@ async def record_message(from_id: int, to_id: int, message: str) -> None:
     поэтому повторно написать нельзя даже после возврата к анкете.
     """
     async with aiosqlite.connect(config.db_path) as conn:
+        if not await _lock_managed_target(conn, to_id):
+            return
         await conn.execute(
             "INSERT OR IGNORE INTO dating_messages (from_id, to_id, message, created_at) "
             "VALUES (?, ?, ?, ?)",
@@ -1098,14 +1366,14 @@ async def random_profiles(exclude_id: int, limit: int = 2) -> list[dict]:
         conn.row_factory = aiosqlite.Row
         cur = await conn.execute(
             """
-            SELECT user_id, username, name, age, gender, bio, video_note_id, dating_photo_id,
+            SELECT user_id, username, name, age, gender, bio, video_note_id, dating_photo_id, dating_video_id,
                    premium_until
               FROM users
              WHERE user_id != ?
                AND banned = 0
                AND is_active = 1
                AND anketa_done = 1
-               AND (video_note_id IS NOT NULL OR dating_photo_id IS NOT NULL)
+               AND (video_note_id IS NOT NULL OR dating_photo_id IS NOT NULL OR dating_video_id IS NOT NULL)
                AND name IS NOT NULL
                AND COALESCE(moderation, 'approved') = 'approved'
              ORDER BY RANDOM()
@@ -1114,6 +1382,32 @@ async def random_profiles(exclude_id: int, limit: int = 2) -> list[dict]:
             (exclude_id, limit),
         )
         return [dict(row) for row in await cur.fetchall()]
+
+
+async def random_real_female_profile(viewer_id: int, excluded: tuple[int, ...] = ()) -> dict | None:
+    """Выбирает активную анкету девушки для рекомендации в рассылке."""
+    skipped_ids = (viewer_id, *excluded)
+    placeholders = ", ".join("?" for _ in skipped_ids)
+    async with aiosqlite.connect(config.db_path) as conn:
+        conn.row_factory = aiosqlite.Row
+        cur = await conn.execute(
+            f"""
+            SELECT user_id, username, name, age, gender, bio, premium_until,
+                   video_note_id, dating_photo_id, dating_video_id
+              FROM users
+             WHERE user_id > 0 AND user_id NOT IN ({placeholders})
+               AND gender = 'female' AND is_seed = 0 AND managed_by IS NULL
+               AND is_active = 1 AND banned = 0 AND anketa_done = 1
+               AND COALESCE(moderation, 'approved') = 'approved'
+               AND name IS NOT NULL
+               AND COALESCE(NULLIF(video_note_id, ''), NULLIF(dating_photo_id, ''), NULLIF(dating_video_id, '')) IS NOT NULL
+             ORDER BY RANDOM()
+             LIMIT 1
+            """,
+            skipped_ids,
+        )
+        row = await cur.fetchone()
+        return dict(row) if row else None
 
 
 async def any_circle() -> str | None:
@@ -1179,7 +1473,7 @@ async def top_by_likes(limit: int = 3, season: int | None = None) -> list[dict]:
         cur = await conn.execute(
             """
             SELECT u.user_id, u.username, u.name, u.age, u.gender, u.bio,
-                   u.video_note_id, u.dating_photo_id, u.premium_until,
+                   u.video_note_id, u.dating_photo_id, u.dating_video_id, u.premium_until,
                    COUNT(*) AS likes,
                    MAX(l.created_at) AS last_like
               FROM dating_likes l
@@ -1187,7 +1481,7 @@ async def top_by_likes(limit: int = 3, season: int | None = None) -> list[dict]:
              WHERE l.created_at >= ? AND l.created_at < ?
                AND u.banned = 0
                AND u.anketa_done = 1
-               AND (u.video_note_id IS NOT NULL OR u.dating_photo_id IS NOT NULL)
+               AND (u.video_note_id IS NOT NULL OR u.dating_photo_id IS NOT NULL OR u.dating_video_id IS NOT NULL)
                AND COALESCE(u.moderation, 'approved') = 'approved'
              GROUP BY l.to_id
              ORDER BY likes DESC, last_like ASC
@@ -1227,7 +1521,7 @@ async def top_place(user_id: int, season: int | None = None) -> tuple[int, int]:
                   JOIN users u ON u.user_id = l.to_id
                  WHERE l.created_at >= ? AND l.created_at < ?
                    AND u.banned = 0 AND u.anketa_done = 1
-                   AND (u.video_note_id IS NOT NULL OR u.dating_photo_id IS NOT NULL)
+                   AND (u.video_note_id IS NOT NULL OR u.dating_photo_id IS NOT NULL OR u.dating_video_id IS NOT NULL)
                  GROUP BY l.to_id
                 HAVING c > ? OR (c = ? AND last_like < ?)
             )
@@ -1256,13 +1550,13 @@ async def top_participants(season: int | None = None) -> int:
 async def pin_onboarding_profile(slot: int, source_user_id: int) -> bool:
     """Закрепляет анкету пользователя в витрину для новичков.
 
-    Копирует имя, возраст, пол, описание и кружок в отдельную таблицу —
+    Копирует имя, возраст, пол, описание и вложение в отдельную таблицу —
     после этого запись не зависит от users: анкету можно удалить, скрыть
     или забанить пользователя, а витрина не изменится.
 
     slot — порядковый номер показа (0 = первая, 1 = вторая и так далее).
     Повторный вызов с тем же slot заменяет прежнюю закреплённую анкету.
-    False — у пользователя нет анкеты с фото или кружком.
+    False — у пользователя нет анкеты с фото, видео или кружком.
     """
     profile = await get_profile(source_user_id)
     if not has_profile_media(profile):
@@ -1273,13 +1567,14 @@ async def pin_onboarding_profile(slot: int, source_user_id: int) -> bool:
             """
             INSERT OR REPLACE INTO onboarding_pins
                 (slot, source_user_id, name, age, gender, bio,
-                 video_note_id, dating_photo_id, pinned_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 video_note_id, dating_photo_id, dating_video_id, pinned_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 slot, source_user_id,
                 profile.get("name"), profile.get("age"), profile.get("gender"),
-                profile.get("bio"), profile.get("video_note_id"), profile.get("dating_photo_id"), int(time.time()),
+                profile.get("bio"), profile.get("video_note_id"), profile.get("dating_photo_id"),
+                profile.get("dating_video_id"), int(time.time()),
             ),
         )
         await conn.commit()
@@ -1335,6 +1630,8 @@ async def top_season_awarded(season: int) -> bool:
 async def add_complaint(from_id: int, to_id: int, reason: str) -> None:
     """Сохраняет жалобу на анкету."""
     async with aiosqlite.connect(config.db_path) as conn:
+        if not await _lock_managed_target(conn, to_id):
+            return
         await conn.execute(
             "INSERT INTO dating_complaints (from_id, to_id, reason, created_at) "
             "VALUES (?, ?, ?, ?)",
@@ -1359,7 +1656,7 @@ async def complaints_queue(limit: int = 50) -> list[dict]:
                    MAX(c.created_at)          AS last_at,
                    GROUP_CONCAT(DISTINCT c.reason) AS reasons,
                    u.username, u.name, u.age, u.gender, u.bio,
-                   u.video_note_id, u.dating_photo_id, u.banned, u.is_active
+                   u.video_note_id, u.dating_photo_id, u.dating_video_id, u.banned, u.is_active
               FROM dating_complaints c
               LEFT JOIN users u ON u.user_id = c.to_id
              GROUP BY c.to_id
@@ -1516,7 +1813,7 @@ async def admin_stats() -> dict:
             except Exception:
                 return 0
 
-        anketa = "anketa_done = 1 AND (video_note_id IS NOT NULL OR dating_photo_id IS NOT NULL) AND banned = 0"
+        anketa = "anketa_done = 1 AND (video_note_id IS NOT NULL OR dating_photo_id IS NOT NULL OR dating_video_id IS NOT NULL) AND banned = 0"
 
         stats = {
             "profiles": await num(f"SELECT COUNT(*) FROM users WHERE {anketa}"),
@@ -1617,11 +1914,11 @@ async def dating_stats() -> dict:
         return {
             "profiles": await scalar(
                 "SELECT COUNT(*) FROM users WHERE anketa_done = 1 "
-                "AND (video_note_id IS NOT NULL OR dating_photo_id IS NOT NULL)"
+                "AND (video_note_id IS NOT NULL OR dating_photo_id IS NOT NULL OR dating_video_id IS NOT NULL)"
             ),
             "active": await scalar(
                 "SELECT COUNT(*) FROM users WHERE anketa_done = 1 AND is_active = 1 "
-                "AND (video_note_id IS NOT NULL OR dating_photo_id IS NOT NULL)"
+                "AND (video_note_id IS NOT NULL OR dating_photo_id IS NOT NULL OR dating_video_id IS NOT NULL)"
             ),
             "likes": await scalar("SELECT COUNT(*) FROM dating_likes"),
             "matches": await scalar("SELECT COUNT(*) FROM dating_matches"),

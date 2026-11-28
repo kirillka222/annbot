@@ -18,15 +18,18 @@ import time
 
 from aiogram import Bot, F, Router
 from aiogram.filters import Command
+from aiogram.fsm.context import FSMContext
 from aiogram.types import (
     CallbackQuery,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     LabeledPrice,
     Message,
+    PreCheckoutQuery,
 )
 
 import db
+import dating_db
 import economy
 from config import config
 from keyboards import BTN_PREMIUM, MAIN_MENU
@@ -36,10 +39,7 @@ router = Router(name="premium")
 
 # Префикс payload, по которому отличаем оплату подписки от покупки монет
 PAYLOAD_PREFIX = "premium"
-
-
-# Бессрочная подписка: срок в днях, который считаем «навсегда»
-LIFETIME_DAYS = 36500
+RECOMMENDATION_SOURCE = "vipmail"
 
 
 def pe(emoji_id: str, fallback: str) -> str:
@@ -63,6 +63,7 @@ def perks_text() -> str:
         f"бесплатно поднимай анкету в начало ленты\n"
         f"{pe(config.icon_perk_write, '✉️')} <b>Пиши первым</b> — имя в анкете "
         f"становится ссылкой, можно написать не дожидаясь взаимной симпатии\n"
+        "🔗 <b>Ссылки в анкете</b> — добавляй кликабельные ссылки в описание\n"
         f"{pe(config.icon_perk_nosub, '🚫')} <b>Без обязательных подписок</b>\n"
         f"{pe(config.icon_perk_badge, '⭐')} <b>Значок премиума</b> в анкете"
     )
@@ -83,24 +84,14 @@ PREMIUM_PERKS = _Perks()
 def premium_plans() -> list[tuple[int, int, str]]:
     """(дней, цена в звёздах, подпись)."""
     return [
-        (1, config.premium_price_day, "День"),
         (7, config.premium_price_week, "Неделя"),
         (30, config.premium_price_month, "Месяц"),
-        (LIFETIME_DAYS, config.premium_price_lifetime, "Бессрочно"),
     ]
 
 
-def plan_discount(days: int, price: int) -> int:
-    """Процент выгоды для тарифа. 0 — не показывать.
-
-    Берём значение из .env, а не считаем: расчётные цифры выходят рваными
-    (вроде -71%), а круглые читаются лучше и не меняются от правки цен.
-    """
-    if days == 30:
-        return config.premium_discount_month
-    if days == LIFETIME_DAYS:
-        return config.premium_discount_lifetime
-    return 0
+def plan_discount(days: int) -> int:
+    """Процент выгоды для тарифа. 0 — не показывать."""
+    return config.premium_discount_month if days == 30 else 0
 
 
 def plan_by_days(days: int) -> tuple[int, int, str] | None:
@@ -110,8 +101,9 @@ def plan_by_days(days: int) -> tuple[int, int, str] | None:
     return None
 
 
-async def build_premium_text(user_id: int) -> str:
-    until = await economy.get_premium_until(user_id)
+async def build_premium_text(user_id: int, *, until: int | None = None) -> str:
+    if until is None:
+        until = await economy.get_premium_until(user_id)
     active = until > int(time.time())
 
     if active:
@@ -130,7 +122,7 @@ async def build_premium_text(user_id: int) -> str:
 
     text += "\n\n<b>Тарифы:</b>\n"
     for days, price, label in premium_plans():
-        discount = plan_discount(days, price)
+        discount = plan_discount(days)
         hint = f" <i>(-{discount}% Выгода)</i>" if discount else ""
         text += f"• {label} — {price} ⭐{hint}\n"
 
@@ -138,16 +130,17 @@ async def build_premium_text(user_id: int) -> str:
     return text
 
 
-def premium_kb(active: bool) -> InlineKeyboardMarkup:
+def premium_kb(active: bool, *, recommendation_message_id: int | None = None) -> InlineKeyboardMarkup:
     rows = []
+    source = f":{RECOMMENDATION_SOURCE}:{recommendation_message_id}" if recommendation_message_id is not None else ""
 
     for days, price, label in premium_plans():
         prefix = "Продлить · " if active else ""
-        discount = plan_discount(days, price)
+        discount = plan_discount(days)
         suffix = f" (-{discount}% Выгода)" if discount else ""
         btn = InlineKeyboardButton(
             text=f"{prefix}{label} — {price} ⭐{suffix}",
-            callback_data=f"prem:buy:{days}",
+            callback_data=f"prem:buy:{days}{source}",
         )
         btn.style = "success"
         rows.append([btn])
@@ -193,16 +186,33 @@ async def cb_premium_menu(callback: CallbackQuery) -> None:
 # ПОКУПКА ПОДПИСКИ ЗА ЗВЁЗДЫ
 # ==========================================================================
 
+def _recommendation_message_id(value: str) -> int | None:
+    if len(value) <= 19 and value.isascii() and value.isdecimal():
+        message_id = int(value)
+        if 0 < message_id <= 2**63 - 1:
+            return message_id
+    return None
+
+
 @router.callback_query(F.data.startswith("prem:buy:"))
 async def cb_buy_premium(callback: CallbackQuery) -> None:
-    days = int(callback.data.split(":")[2])
-    plan = plan_by_days(days)
+    raw_days, _, source_data = callback.data.removeprefix("prem:buy:").partition(":")
+    source, _, raw_message_id = source_data.partition(":")
+    message_id = _recommendation_message_id(raw_message_id)
+    valid_source = not source_data or (
+        source == RECOMMENDATION_SOURCE and message_id is not None
+    )
+    plan = plan_by_days(int(raw_days)) if raw_days.isdecimal() and valid_source else None
 
     if plan is None:
-        await callback.answer("Неизвестный тариф", show_alert=True)
+        await callback.answer(
+            "Нажми «ПОКАЗАТЬ» в рассылке, чтобы заново открыть тарифы."
+            if source == RECOMMENDATION_SOURCE else "Тариф недоступен. Открой меню «Премиум».",
+            show_alert=True,
+        )
         return
 
-    _, price, label = plan
+    days, price, label = plan
     await callback.answer()
 
     try:
@@ -212,6 +222,10 @@ async def cb_buy_premium(callback: CallbackQuery) -> None:
 
     # payload несёт срок подписки — по нему начисляем премиум после оплаты
     payload = f"{PAYLOAD_PREFIX}_{days}_{callback.from_user.id}_{int(time.time())}"
+    if source:
+        payload += f"_{source}"
+    if message_id is not None:
+        payload += f"_{message_id}"
 
     await callback.message.answer_invoice(
         title=f"Премиум — {label.lower()}",
@@ -227,21 +241,67 @@ async def cb_buy_premium(callback: CallbackQuery) -> None:
     )
 
 
+@router.pre_checkout_query(F.invoice_payload.startswith(f"{PAYLOAD_PREFIX}_"))
+async def premium_pre_checkout(query: PreCheckoutQuery) -> None:
+    parts = query.invoice_payload.split("_")
+    source = parts[4:]
+    message_id = _recommendation_message_id(source[-1]) if len(source) == 2 else None
+    valid_source = not source or (
+        len(source) == 2 and source[0] == RECOMMENDATION_SOURCE and message_id is not None
+    )
+    plan = plan_by_days(int(parts[1])) if len(parts) >= 4 and valid_source and parts[1].isdecimal() else None
+    if (
+        plan is not None
+        and parts[2] == str(query.from_user.id)
+        and query.currency == "XTR"
+        and query.total_amount == plan[1]
+    ):
+        if message_id is not None:
+            from handlers.premium_broadcast import pick_recommendation
+
+            until, opened = await dating_db.vipmail_access(query.from_user.id, message_id)
+            if opened or until > int(time.time()):
+                error = (
+                    "Анкета из этой рассылки уже открыта." if opened
+                    else "Premium уже активен. Нажми «ПОКАЗАТЬ» в рассылке."
+                )
+                await query.answer(ok=False, error_message=error)
+                return
+            if not await pick_recommendation(query.from_user.id):
+                await query.answer(ok=False, error_message="Сейчас подходящих анкет нет. Попробуй позже.")
+                return
+        await query.answer(ok=True)
+        return
+
+    await query.answer(
+        ok=False,
+        error_message=(
+            "Счёт устарел. Нажми «ПОКАЗАТЬ» в рассылке и выбери тариф заново."
+            if source[:1] == [RECOMMENDATION_SOURCE]
+            else "Счёт устарел. Открой «Премиум» и выбери тариф заново."
+        ),
+    )
+
+
 @router.message(
     F.successful_payment,
     F.successful_payment.invoice_payload.startswith(PAYLOAD_PREFIX),
 )
-async def premium_paid(message: Message) -> None:
+async def premium_paid(message: Message, state: FSMContext, bot: Bot) -> None:
     """Начисляет подписку после оплаты.
 
-    Хендлер обязан срабатывать раньше общего обработчика платежей из
-    handlers/shop.py, иначе оплата подписки превратится в начисление монет.
-    Порядок задан в main.py: premium.router идёт перед shop.router.
+    Порядок роутеров в main.py защищает оплату от перехвата мастером анкеты
+    и общим обработчиком покупок монет.
     """
-    parts = message.successful_payment.invoice_payload.split("_")
+    payment = message.successful_payment
+    parts = payment.invoice_payload.split("_")
     days = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 30
 
-    until = await economy.grant_premium(message.from_user.id, days)
+    buyer = message.from_user
+    await db.get_or_create_user(buyer.id, buyer.username)
+    until = await economy.grant_premium(buyer.id, days, charge_id=payment.telegram_payment_charge_id)
+    if not until:
+        return
 
     await message.answer(
         "⭐ <b>Премиум активирован!</b>\n\n"
@@ -250,6 +310,11 @@ async def premium_paid(message: Message) -> None:
         reply_markup=MAIN_MENU,
         parse_mode="HTML",
     )
+    if parts[4:5] == [RECOMMENDATION_SOURCE]:
+        from handlers.premium_broadcast import reveal_recommendation
+
+        broadcast_message_id = _recommendation_message_id(parts[5]) if len(parts) == 6 else None
+        await reveal_recommendation(message, state, bot, buyer.id, broadcast_message_id or message.message_id)
 
 
 # ==========================================================================

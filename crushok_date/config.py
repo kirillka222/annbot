@@ -161,15 +161,11 @@ class Config:
     boost_price_stars: int = int(os.getenv("BOOST_PRICE_STARS", "29"))
 
     # ===== ПРЕМИУМ-ПОДПИСКА (покупается за Telegram Stars) =====
-    premium_price_day: int = int(os.getenv("PREMIUM_PRICE_DAY", "29"))
-    premium_price_week: int = int(os.getenv("PREMIUM_PRICE_WEEK", "99"))
-    premium_price_month: int = int(os.getenv("PREMIUM_PRICE_MONTH", "249"))
-    # Бессрочная подписка вместо годовой
-    premium_price_lifetime: int = int(os.getenv("PREMIUM_PRICE_LIFETIME", "549"))
+    premium_price_week: int = int(os.getenv("PREMIUM_PRICE_WEEK", "179"))
+    premium_price_month: int = int(os.getenv("PREMIUM_PRICE_MONTH", "349"))
 
     # Проценты выгоды в подписи тарифа. 0 - не показывать.
     premium_discount_month: int = int(os.getenv("PREMIUM_DISCOUNT_MONTH", "70"))
-    premium_discount_lifetime: int = int(os.getenv("PREMIUM_DISCOUNT_LIFETIME", "85"))
 
     # ===== МОДЕРАЦИЯ АНКЕТ =====
     # ВЫКЛЮЧЕНА. Анкета сразу становится активной и попадает в ленту.

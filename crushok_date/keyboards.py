@@ -55,7 +55,8 @@ BTN_SKIP = "⏭ Пропустить"
 BTN_CONFIRM_YES = "✅ Всё верно"
 BTN_CONFIRM_REDO = "🔄 Заполнить заново"
 BTN_CONFIRM_VIDEO_REDO = "🎥 Заменить кружок"
-BTN_CONFIRM_MEDIA_REDO = "🔄 Заменить фото или кружок"
+BTN_CONFIRM_MEDIA_REDO = "🔄 Заменить вложение"
+BTN_CONFIRM_MEDIA_REDO_LEGACY = "🔄 Заменить фото или кружок"
 
 
 # ==========================================================================

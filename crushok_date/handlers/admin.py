@@ -162,6 +162,8 @@ ADMIN_PANEL_TEXT = (
     "<code>/deluser id</code> или <code>/deluser @username</code> — удалить\n"
     "<code>/circles</code> — все кружки · <code>/photos</code> — анкеты с фото\n"
     "<code>/stats</code> — общая статистика\n\n"
+    "<code>/vipmail</code> — предпросмотр и отправка рассылки Premium\n"
+    "<code>/createfake</code> — создать анкету бота · <code>/fakes</code> — управление\n\n"
     "Выберите действие:"
 )
 
@@ -175,6 +177,7 @@ def _admin_panel_kb() -> InlineKeyboardMarkup:
                 InlineKeyboardButton(text="📷 Анкеты с фото", callback_data="app:0"),
             ],
             [InlineKeyboardButton(text="📌 Закреплённые", callback_data="acpinned")],
+            [InlineKeyboardButton(text="🎭 Анкеты бота", callback_data="managed:list:0")],
             [InlineKeyboardButton(text="🗑 Удалить все кружки", callback_data="admin_delete_all_circles")],
             [InlineKeyboardButton(text="👥 Список пользователей", callback_data="admin_users_list")],
             [InlineKeyboardButton(text="🔄 Очистить все анкеты", callback_data="admin_clear_ankets")],
@@ -227,6 +230,7 @@ async def admin_stats(callback: CallbackQuery) -> None:
                 InlineKeyboardButton(text="📹 Кружки", callback_data="acp:0"),
                 InlineKeyboardButton(text="📷 Анкеты с фото", callback_data="app:0"),
             ],
+            [InlineKeyboardButton(text="🔗 Реферальные ссылки в био", callback_data="rbio:0")],
             [InlineKeyboardButton(text="« Назад", callback_data="admin_back")]
         ]
     )
@@ -884,6 +888,7 @@ def _stats_kb() -> InlineKeyboardMarkup:
                 InlineKeyboardButton(text="📹 Кружки", callback_data="acp:0"),
                 InlineKeyboardButton(text="📷 Анкеты с фото", callback_data="app:0"),
             ],
+            [InlineKeyboardButton(text="🔗 Реферальные ссылки в био", callback_data="rbio:0")],
             [
                 InlineKeyboardButton(text="🔄 Обновить", callback_data="stats_refresh"),
                 InlineKeyboardButton(text="❌ Закрыть", callback_data="admin_close"),
@@ -971,9 +976,7 @@ async def _build_stats_text() -> str:
         "",
         "⭐ <b>Премиум</b>",
         f"• Активных подписок: <b>{ds['premium']}</b>",
-        f"• Тарифы (звёзд): день {config.premium_price_day} · "
-        f"неделя {config.premium_price_week} · месяц {config.premium_price_month} · "
-        f"бессрочно {config.premium_price_lifetime}",
+        f"• Тарифы (звёзд): неделя {config.premium_price_week} · месяц {config.premium_price_month}",
         f"• Лимит анкет в сутки: <b>{config.daily_profile_limit}</b>",
         "",
         "🎯 <b>Задания и рефералы</b>",
@@ -999,6 +1002,53 @@ async def _build_stats_text() -> str:
             lines.append(f"{i}. {_fmt_user_label(row)} — {row['invited']} чел.")
 
     return "\n".join(lines)
+
+
+@router.callback_query(F.data.regexp(r"^rbio:[0-9]{1,9}$"))
+async def cb_ref_bio_users(callback: CallbackQuery) -> None:
+    message = callback.message
+    if not _is_admin(callback.from_user.id):
+        await safe_answer(callback, "⛔ Нет доступа", show_alert=True)
+        return
+    if not isinstance(message, Message) or message.chat.type != "private":
+        await safe_answer(callback, "Открой статистику в личном чате с ботом.", show_alert=True)
+        return
+    await safe_answer(callback)
+
+    page_size = 15
+    total, page, users = await db.ref_bio_users_page(int(callback.data.split(":")[1]), page_size)
+    pages = max(1, (total + page_size - 1) // page_size)
+    lines = [
+        "🔗 <b>Реферальные ссылки в био Telegram</b>",
+        f"Найдено по последней проверке: <b>{total}</b>",
+    ]
+    rows = []
+    if users:
+        lines.append("")
+        for number, user in enumerate(users, page * page_size + 1):
+            name = esc((user["name"] or "Без имени")[:40])
+            username = f" · @{esc(user['username'])}" if user["username"] else ""
+            lines.append(f"{number}. <b>{name}</b>{username} · <code>{user['user_id']}</code>")
+            lines.append(f"    Проверено: {_fmt_date(user['checked_at'])}")
+    else:
+        lines.extend(["", "Пока ни одной подтверждённой ссылки."])
+    if pages > 1:
+        nav = []
+        if page > 0:
+            nav.append(InlineKeyboardButton(text="⬅️", callback_data=f"rbio:{page - 1}"))
+        nav.append(InlineKeyboardButton(text=f"{page + 1}/{pages}", callback_data="acnoop"))
+        if page + 1 < pages:
+            nav.append(InlineKeyboardButton(text="➡️", callback_data=f"rbio:{page + 1}"))
+        rows.append(nav)
+    rows.append([InlineKeyboardButton(text="« К статистике", callback_data="stats_refresh")])
+
+    try:
+        await message.edit_text(
+            "\n".join(lines), reply_markup=InlineKeyboardMarkup(inline_keyboard=rows), parse_mode="HTML",
+        )
+    except TelegramBadRequest as exc:
+        if "message is not modified" not in exc.message.lower():
+            raise
 
 
 # ==========================================================================
@@ -2143,10 +2193,10 @@ async def send_next_pending(bot: Bot, chat_id: int, admin_id: int) -> None:
                 raise
             logger.warning("Вложение анкеты %s не открывается на модерации", user_id)
             if await dating_db.set_moderation(
-                user_id, dating_db.MOD_REJECTED, "фото или кружок не открывается", revision=revision,
+                user_id, dating_db.MOD_REJECTED, "вложение анкеты не открывается", revision=revision,
             ):
                 await bot.send_message(
-                    chat_id, "⚠️ Фото или кружок не открывается. Анкета отклонена.",
+                    chat_id, "⚠️ Вложение анкеты не открывается. Анкета отклонена.",
                 )
 
     await bot.send_message(
@@ -2190,7 +2240,7 @@ async def cmd_mod_stats(message: Message) -> None:
         f"🔍 <b>Модерация</b>\n\n"
         f"⏳ Ждут проверки: <b>{pending}</b>\n"
         f"✅ Одобрено и активно: <b>{stats['active']}</b>\n"
-        f"🪪 Всего анкет с фото или кружком: <b>{stats['profiles']}</b>\n\n"
+        f"🪪 Всего анкет с фото, видео или кружком: <b>{stats['profiles']}</b>\n\n"
         f"Открыть очередь: /moderation",
         parse_mode="HTML",
     )
@@ -2300,7 +2350,7 @@ async def cb_moderation(callback: CallbackQuery, bot: Bot) -> None:
                 "❌ <b>Анкета не прошла модерацию</b>\n\n"
                 f"Причина: {esc(user_reason)}.\n\n"
                 "Заполните анкету заново — команда /anketa. "
-                "Добавьте фото или кружок, на котором хорошо видно лицо.",
+                "Добавьте фото, видео или кружок, где хорошо видно лицо.",
                 parse_mode="HTML",
             )
         except Exception:
@@ -2415,7 +2465,7 @@ async def send_next_complaint(bot: Bot, chat_id: int, skip: set[int] | None = No
     )
     reports = f"<b>Кто жаловался:</b>\n{who}"
     full_text = f"{text}\n\n{reports}"
-    separate_reports = bool(item.get("dating_photo_id")) and len(full_text) > 1024
+    separate_reports = bool(item.get("dating_photo_id") or item.get("dating_video_id")) and len(full_text) > 1024
 
     from handlers.dating import is_invalid_profile_media, send_anketa_card
 
@@ -2427,7 +2477,7 @@ async def send_next_complaint(bot: Bot, chat_id: int, skip: set[int] | None = No
             raise
         logger.warning("Жалобы: вложение анкеты %s не открывается", user_id)
         await bot.send_message(
-            chat_id, full_text + "\n\n⚠️ Фото или кружок не открывается.",
+            chat_id, full_text + "\n\n⚠️ Вложение анкеты не открывается.",
             reply_markup=keyboard, parse_mode="HTML",
         )
     else:
@@ -2978,7 +3028,7 @@ async def cmd_pin_onboard(message: Message) -> None:
 
     if not ok:
         await message.answer(
-            f"⚠️ У пользователя <code>{user_id}</code> нет анкеты с фото или кружком — "
+            f"⚠️ У пользователя <code>{user_id}</code> нет анкеты с фото, видео или кружком — "
             "закреплять нечего.",
             parse_mode="HTML",
         )
@@ -3038,4 +3088,4 @@ async def cmd_onboard_pins(message: Message, bot: Bot) -> None:
         except TelegramBadRequest as exc:
             if not is_invalid_profile_media(exc):
                 raise
-            await message.answer(text + "\nФото или кружок не открывается.", parse_mode="HTML")
+            await message.answer(text + "\nВложение анкеты не открывается.", parse_mode="HTML")

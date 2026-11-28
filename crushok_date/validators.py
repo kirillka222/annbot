@@ -6,6 +6,7 @@ validators.py — проверки пользовательского текст
 """
 
 import re
+from urllib.parse import urlsplit
 
 
 # ===== СПИСОК ЗАПРЕТНЫХ СЛОВ =====
@@ -184,4 +185,48 @@ def validate_text(text: str, field_name: str = "текст") -> tuple[bool, str]
         return False, "❌ Текст не должен содержать ссылки, упоминания (@) или email-адреса."
     if has_forbidden_words(text):
         return False, "❌ Текст содержит запрещенные слова. Пожалуйста, напиши без мата и оскорблений."
+    return True, ""
+
+
+BIO_WITH_LINKS_LIMIT = 500
+_BIO_LINK = re.compile(r'(?<![\w@])((?:https?://|(?:t\.me/|telegram\.me/|www\.))[^\s<>"\\]+)', re.IGNORECASE)
+
+
+def split_bio_links(text: str) -> list[str]:
+    """Чередует обычный текст и ссылки, сохраняя исходный порядок."""
+    parts = _BIO_LINK.split(text)
+    for index in range(1, len(parts), 2):
+        link = parts[index].rstrip(".,!?;:")
+        parts[index + 1] = parts[index][len(link):] + parts[index + 1]
+        parts[index] = link
+    return parts
+
+
+def bio_link_url(link: str) -> str | None:
+    """Приводит ссылку к полному HTTP(S)-адресу для кнопки перехода."""
+    url = link if link.lower().startswith(("http://", "https://")) else f"https://{link}"
+    try:
+        parsed = urlsplit(url)
+        if parsed.hostname and "." in parsed.hostname and parsed.username is None and parsed.port != 0:
+            return url
+    except ValueError:
+        pass
+    return None
+
+
+def validate_profile_bio(text: str, limit: int, premium: bool) -> tuple[bool, str]:
+    parts = split_bio_links(text)
+    links = parts[1::2]
+    if links and not premium:
+        return False, "🔗 Ссылки в описании доступны с Premium."
+    if links and (len(text) > BIO_WITH_LINKS_LIMIT or any(not bio_link_url(link) for link in links)):
+        return False, f"Пришли корректные ссылки. Описание вместе со ссылками — до {BIO_WITH_LINKS_LIMIT} символов."
+
+    plain = "".join(parts[::2]).strip()
+    if len(plain) > limit:
+        return False, f"❌ Слишком длинно: {len(plain)} символов из {limit}.\nСократи, пожалуйста."
+    if plain and not is_russian_only(plain):
+        return False, "❌ Описание пиши русскими буквами."
+    if plain or not links:
+        return validate_text(plain, "описание")
     return True, ""

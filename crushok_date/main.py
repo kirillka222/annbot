@@ -15,7 +15,7 @@ import db
 import economy
 from config import config
 from handlers import (
-    admin, browse, common, dating, premium, profile, shop, tasks,
+    admin, browse, common, dating, managed_profiles, premium, premium_broadcast, profile, shop, tasks,
 )
 from logging_middleware import (
     BanMiddleware,
@@ -68,13 +68,13 @@ def setup_dispatcher() -> Dispatcher:
     # Сериализация обновлений одного пользователя защищает от двойных нажатий.
     routers = [
         admin.router,
+        premium_broadcast.router,
+        managed_profiles.router,
         dating.admin_commands,
         tasks.router,
-        dating.router,
-        # premium.router обязан идти ПЕРЕД shop.router: оба ловят
-        # successful_payment, и оплата подписки не должна превратиться
-        # в начисление монет.
+        # Оплата Premium должна обрабатываться до мастера анкеты и магазина монет.
         premium.router,
+        dating.router,
         common.router,
         profile.router,
         browse.router,
@@ -271,10 +271,10 @@ async def log_database_state() -> None:
 
             cur = await conn.execute(
                 "SELECT COUNT(*) FROM users WHERE anketa_done = 1 "
-                "AND (video_note_id IS NOT NULL OR dating_photo_id IS NOT NULL)"
+                "AND (video_note_id IS NOT NULL OR dating_photo_id IS NOT NULL OR dating_video_id IS NOT NULL)"
             )
             row = await cur.fetchone()
-            logger.info("   анкет с фото или кружком: %s", row[0] if row else 0)
+            logger.info("   анкет с фото, видео или кружком: %s", row[0] if row else 0)
     except Exception as e:
         logger.warning("Не удалось прочитать состояние базы: %s", e)
 

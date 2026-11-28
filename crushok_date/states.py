@@ -39,3 +39,11 @@ class BrowseStates(StatesGroup):
     """
     viewing = State()
     complaint = State()
+
+
+class ManagedBrowseStates(StatesGroup):
+    viewing = State()
+
+
+class ManagedDeleteStates(StatesGroup):
+    confirming = State()
