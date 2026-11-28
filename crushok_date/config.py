@@ -161,8 +161,8 @@ class Config:
     boost_price_stars: int = int(os.getenv("BOOST_PRICE_STARS", "29"))
 
     # ===== ПРЕМИУМ-ПОДПИСКА (покупается за Telegram Stars) =====
-    premium_price_week: int = int(os.getenv("PREMIUM_PRICE_WEEK", "179"))
-    premium_price_month: int = int(os.getenv("PREMIUM_PRICE_MONTH", "349"))
+    premium_price_week: int = 179
+    premium_price_month: int = 349
 
     # Проценты выгоды в подписи тарифа. 0 - не показывать.
     premium_discount_month: int = int(os.getenv("PREMIUM_DISCOUNT_MONTH", "70"))
