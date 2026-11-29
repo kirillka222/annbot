@@ -3,11 +3,15 @@ import asyncio
 import tempfile
 import time
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 import aiosqlite
 import db
 import dating_db
 import economy
+from profile_visibility import delete_card_messages, track_card
 from config import config
 
 
@@ -27,6 +31,45 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
         for uid,gender,looking in [(1001,'male','female'),(1002,'female','male')]:
             await db.get_or_create_user(uid,None)
             await dating_db.save_profile(uid,'Тест',23,gender,looking,None,f'fake{uid}')
+
+    async def test_ban_hides_cards_for_existing_and_new_viewers(self):
+        self.assertTrue(await dating_db.pin_onboarding_profile(0, 1002))
+        self.assertEqual(len(await dating_db.get_onboarding_pins(public=True)), 1)
+        await db.get_or_create_user(1003, None)
+        await dating_db.save_profile(1003, "Новый", 20, "male", "female", None, "circle")
+        for viewer in (1001, 1003):
+            self.assertEqual((await dating_db.next_candidate(viewer))["user_id"], 1002)
+        await dating_db.add_like(1002, 1001)
+        self.assertEqual((await dating_db.get_pending_like(1001))["user_id"], 1002)
+        await dating_db.add_like(1001, 1002)
+        self.assertEqual((await dating_db.get_matches(1001))[0]["user_id"], 1002)
+
+        bot = SimpleNamespace(delete_messages=AsyncMock(return_value=True))
+        sent_at = datetime.now(timezone.utc)
+        circle = SimpleNamespace(message_id=11, date=sent_at)
+        description = SimpleNamespace(message_id=12, date=sent_at)
+        self.assertTrue(await track_card(bot, 1002, 1001, circle, description))
+        self.assertTrue(await dating_db.record_card_messages(
+            1002, 1001, [(10, int(sent_at.timestamp()) - dating_db.CARD_DELETE_WINDOW - 1)],
+        ))
+
+        await db.set_banned(1002, True)
+
+        self.assertIsNone(await dating_db.next_candidate(1003))
+        self.assertIsNone(await dating_db.get_pending_like(1001))
+        self.assertEqual(await dating_db.get_matches(1001), [])
+        self.assertEqual(await dating_db.get_onboarding_pins(public=True), [])
+        self.assertEqual(len(await dating_db.get_onboarding_pins()), 1)
+
+        self.assertEqual(await dating_db.blocked_card_messages(), [(1001, 11), (1001, 12)])
+        await delete_card_messages(bot, 1001, [11, 12])
+        bot.delete_messages.assert_awaited_once_with(1001, [11, 12])
+        self.assertEqual(await dating_db.blocked_card_messages(), [])
+
+        # A card sent concurrently with the ban is removed immediately.
+        self.assertFalse(await track_card(bot, 1002, 1003, description))
+        bot.delete_messages.assert_awaited_with(1003, [12])
+        self.assertEqual(await dating_db.blocked_card_messages(), [])
 
     async def test_feed_and_preservation(self):
         self.assertEqual((await dating_db.next_candidate(1001))['user_id'],1002)

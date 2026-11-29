@@ -65,6 +65,7 @@ from keyboards import (
     SKIP_MENU,
     SLEEP_MENU,
 )
+from profile_visibility import track_card
 from states import AnketaStates, BrowseStates, EditStates
 from validators import (
     BIO_WITH_LINKS_LIMIT, bio_link_url, has_letters, is_letters_only, split_bio_links,
@@ -234,12 +235,26 @@ async def _send_anketa_description(bot: Bot, chat_id: int, profile: dict, text: 
 
 
 async def send_anketa_card(
-    bot: Bot, chat_id: int, profile: dict, text: str, reply_markup=None, *, circle_markup=None
-) -> Message:
+    bot: Bot, chat_id: int, profile: dict, text: str, reply_markup=None,
+    *, circle_markup=None, public: bool = False,
+) -> Message | None:
     """Отправляет фото или видео с подписью, а кружок с отдельным описанием."""
+    profile_id = profile.get("source_user_id", profile.get("user_id"))
+    messages = []
     if profile.get("video_note_id"):
-        await video_notes.send_circle(bot, chat_id, profile["video_note_id"], reply_markup=circle_markup)
-    return await _send_anketa_description(bot, chat_id, profile, text, reply_markup)
+        messages.append(await video_notes.send_circle(
+            bot, chat_id, profile["video_note_id"], reply_markup=circle_markup,
+        ))
+    try:
+        card = await _send_anketa_description(bot, chat_id, profile, text, reply_markup)
+    except TelegramAPIError:
+        if public and messages:
+            await track_card(bot, profile_id, chat_id, *messages)
+        raise
+    messages.append(card)
+    if public and not await track_card(bot, profile_id, chat_id, *messages):
+        return None
+    return card
 
 
 def is_invalid_profile_media(exc: Exception) -> bool:
@@ -509,17 +524,19 @@ def onboarding_kb() -> InlineKeyboardMarkup:
 
 async def _send_onboarding_circle(bot: Bot, chat_id: int, profile: dict) -> bool:
     try:
-        await send_anketa_card(bot, chat_id, profile, format_profile(profile), onboarding_kb())
+        card = await send_anketa_card(
+            bot, chat_id, profile, format_profile(profile), onboarding_kb(), public=True,
+        )
     except TelegramAPIError as exc:
         logger.warning("Не удалось показать демо-кружок: %s", type(exc).__name__)
         return False
-    return True
+    return card is not None
 
 
 async def onboarding_flow(bot: Bot, chat_id: int, user_id: int) -> None:
     """Показывает женский и мужской кружки, затем предлагает создать анкету."""
     try:
-        pins = await dating_db.get_onboarding_pins()
+        pins = await dating_db.get_onboarding_pins(public=True)
         fixed = []
         for target_id in config.onboarding_profiles:
             if target_id == user_id:
@@ -1253,6 +1270,10 @@ async def send_profile_card(
             return False
         raise
 
+    messages = (circle, card) if circle else (card,)
+    if not await track_card(bot, profile["user_id"], chat_id, *messages):
+        return False
+
     # Показ засчитываем только после реальной отправки — битые анкеты
     # не должны съедать дневной лимит.
     if mode == "feed" and viewer_id:
@@ -1640,6 +1661,9 @@ async def _do_like(
     like_message: str | None = None,
 ) -> None:
     """Лайк: записываем, проверяем взаимность, показываем следующую анкету."""
+    if await dating_db.is_profile_blocked(target_id):
+        await show_next_profile(bot, chat_id, user_id, state, mode=mode)
+        return
     await dating_db.mark_seen(user_id, target_id, "like")
     if mode == "incoming":
         await dating_db.mark_like_seen(target_id, user_id)
@@ -1678,11 +1702,11 @@ async def _do_skip(
     bot: Bot, chat_id: int, user_id: int, target_id: int, mode: str, state: FSMContext
 ) -> None:
     """Пропуск анкеты."""
-    await dating_db.mark_seen(user_id, target_id, "dislike")
-    if mode == "incoming":
-        await dating_db.mark_like_seen(target_id, user_id)
-
-    await _push_history(state, target_id)
+    if not await dating_db.is_profile_blocked(target_id):
+        await dating_db.mark_seen(user_id, target_id, "dislike")
+        if mode == "incoming":
+            await dating_db.mark_like_seen(target_id, user_id)
+        await _push_history(state, target_id)
     await show_next_profile(bot, chat_id, user_id, state, mode=mode)
 
 
@@ -1714,11 +1738,27 @@ async def cb_feed_action(callback: CallbackQuery, state: FSMContext, bot: Bot) -
         await callback.answer()
         return
 
+    if not isinstance(callback.message, Message):
+        await callback.answer("Эта анкета больше недоступна.")
+        return
+
     mode = "incoming" if flag == "i" else "feed"
     user_id = callback.from_user.id
     chat_id = callback.message.chat.id
 
     current = await state.get_data()
+    if await dating_db.is_profile_blocked(target_id):
+        await callback.answer("Эта анкета больше недоступна.")
+        try:
+            await callback.message.delete()
+        except TelegramAPIError:
+            try:
+                await callback.message.edit_reply_markup(reply_markup=None)
+            except TelegramAPIError:
+                pass
+        if current.get("card_message_id") == callback.message.message_id:
+            await show_next_profile(bot, chat_id, user_id, state, mode=mode)
+        return
     if (await state.get_state() != BrowseStates.viewing.state or
             current.get("target_id") != target_id or
             current.get("card_message_id") != callback.message.message_id):
@@ -1902,6 +1942,9 @@ async def browse_report(message: Message, state: FSMContext, bot: Bot) -> None:
     if not target_id:
         await message.answer("Сначала открой анкету.")
         return
+    if await dating_db.is_profile_blocked(target_id):
+        await show_next_profile(bot, message.chat.id, message.from_user.id, state, mode=mode)
+        return
     await _ask_complaint_reason(bot, message.chat.id, target_id, mode)
 
 
@@ -1922,6 +1965,9 @@ async def cb_report(callback: CallbackQuery, state: FSMContext, bot: Bot) -> Non
         return
 
     user_id = callback.from_user.id
+    if await dating_db.is_profile_blocked(target_id):
+        await callback.answer("Эта анкета больше недоступна.")
+        return
     reason = COMPLAINT_REASONS.get(code, "Другое")
 
     await dating_db.add_complaint(user_id, target_id, reason)
@@ -2541,12 +2587,16 @@ async def send_match_card(bot: Bot, chat_id: int, user_id: int) -> bool:
 
     text = format_profile(match, header=header, with_link=True)
     try:
-        await send_anketa_card(bot, chat_id, match, text, _match_kb(left))
+        card = await send_anketa_card(bot, chat_id, match, text, _match_kb(left), public=True)
     except TelegramBadRequest as exc:
         if not is_invalid_profile_media(exc):
             raise
-        await send_html(bot, chat_id, text, reply_markup=_match_kb(left), link_preview_options=NO_PREVIEW)
+        card = await send_html(bot, chat_id, text, reply_markup=_match_kb(left), link_preview_options=NO_PREVIEW)
+        if not await track_card(bot, match["user_id"], chat_id, card):
+            return False
 
+    if card is None:
+        return False
     await dating_db.mark_match_seen(user_id, match["user_id"])
     return True
 
@@ -3142,11 +3192,12 @@ async def send_top_card(bot: Bot, chat_id: int, index: int) -> None:
 
     keyboard = InlineKeyboardMarkup(inline_keyboard=[[button]])
     try:
-        await send_anketa_card(bot, chat_id, member, text, keyboard)
+        await send_anketa_card(bot, chat_id, member, text, keyboard, public=True)
     except TelegramBadRequest as exc:
         if not is_invalid_profile_media(exc):
             raise
-        await send_html(bot, chat_id, text, reply_markup=keyboard)
+        card = await send_html(bot, chat_id, text, reply_markup=keyboard)
+        await track_card(bot, member["user_id"], chat_id, card)
 
 
 @router.callback_query(F.data == "top:me")

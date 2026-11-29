@@ -13,6 +13,7 @@ from aiogram.types import ErrorEvent, PreCheckoutQuery, Message, SuccessfulPayme
 import dating_db
 import db
 import economy
+from profile_visibility import monitor_blocked_cards
 from config import config
 from handlers import (
     admin, browse, common, dating, managed_profiles, premium, premium_broadcast, profile, shop, tasks,
@@ -287,7 +288,7 @@ async def main() -> None:
 
     bot = None
     dp = None
-    bio_monitor = None
+    background_tasks = []
 
     lock = acquire_single_instance_lock()
     if lock is None:
@@ -331,7 +332,10 @@ async def main() -> None:
         logger.info("✅ Бот успешно запущен и готов к работе!")
         logger.info("Начинаю polling...")
 
-        bio_monitor = asyncio.create_task(tasks.monitor_referral_bios(bot, dp))
+        background_tasks = [
+            asyncio.create_task(tasks.monitor_referral_bios(bot, dp)),
+            asyncio.create_task(monitor_blocked_cards(bot)),
+        ]
         await dp.start_polling(bot, close_bot_session=False)
 
     except KeyboardInterrupt:
@@ -340,9 +344,9 @@ async def main() -> None:
         logger.critical(f"❌ КРИТИЧЕСКАЯ ОШИБКА при запуске бота: {e}", exc_info=True)
         raise
     finally:
-        if bio_monitor is not None:
-            bio_monitor.cancel()
-            await asyncio.gather(bio_monitor, return_exceptions=True)
+        for task in background_tasks:
+            task.cancel()
+        await asyncio.gather(*background_tasks, return_exceptions=True)
         if bot or dp:
             await graceful_shutdown(bot, dp)
         logger.info("👋 Работа бота завершена")

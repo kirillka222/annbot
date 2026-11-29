@@ -24,7 +24,18 @@ logger = logging.getLogger(__name__)
 # СХЕМА
 # ==========================================================================
 
+CARD_DELETE_WINDOW = 48 * 60 * 60
+
 DATING_SCHEMA = """
+CREATE TABLE IF NOT EXISTS dating_card_messages (
+    chat_id INTEGER NOT NULL,
+    message_id INTEGER NOT NULL,
+    profile_id INTEGER NOT NULL,
+    sent_at INTEGER NOT NULL,
+    PRIMARY KEY (chat_id, message_id)
+);
+CREATE INDEX IF NOT EXISTS idx_dating_card_messages_sent_at ON dating_card_messages(sent_at);
+
 CREATE TABLE IF NOT EXISTS vipmail_reveals (
     user_id INTEGER NOT NULL,
     message_id INTEGER NOT NULL,
@@ -1547,12 +1558,59 @@ async def top_participants(season: int | None = None) -> int:
         return row[0] if row else 0
 
 
+async def is_profile_blocked(profile_id: int) -> bool:
+    async with aiosqlite.connect(config.db_path) as conn:
+        cursor = await conn.execute("SELECT banned FROM users WHERE user_id = ?", (profile_id,))
+        row = await cursor.fetchone()
+        return row is None or bool(row[0])
+
+
+async def record_card_messages(
+    profile_id: int, chat_id: int, messages: list[tuple[int, int]],
+) -> bool:
+    """Запоминает сообщения, в том числе если бан произошёл во время отправки."""
+    async with aiosqlite.connect(config.db_path) as conn:
+        await conn.executemany(
+            "INSERT OR IGNORE INTO dating_card_messages VALUES (?, ?, ?, ?)",
+            [(chat_id, message_id, profile_id, sent_at) for message_id, sent_at in messages],
+        )
+        cursor = await conn.execute("SELECT banned FROM users WHERE user_id = ?", (profile_id,))
+        row = await cursor.fetchone()
+        await conn.commit()
+        return row is not None and not row[0]
+
+
+async def blocked_card_messages() -> list[tuple[int, int]]:
+    cutoff = int(time.time()) - CARD_DELETE_WINDOW
+    async with aiosqlite.connect(config.db_path) as conn:
+        await conn.execute("DELETE FROM dating_card_messages WHERE sent_at <= ?", (cutoff,))
+        await conn.commit()
+        cursor = await conn.execute(
+            """
+            SELECT card.chat_id, card.message_id
+              FROM dating_card_messages AS card
+              LEFT JOIN users AS u ON u.user_id = card.profile_id
+             WHERE u.user_id IS NULL OR u.banned = 1
+             ORDER BY card.chat_id, card.message_id
+            """
+        )
+        return await cursor.fetchall()
+
+
+async def forget_card_messages(chat_id: int, message_ids: list[int]) -> None:
+    async with aiosqlite.connect(config.db_path) as conn:
+        await conn.executemany(
+            "DELETE FROM dating_card_messages WHERE chat_id = ? AND message_id = ?",
+            [(chat_id, message_id) for message_id in message_ids],
+        )
+        await conn.commit()
+
+
 async def pin_onboarding_profile(slot: int, source_user_id: int) -> bool:
     """Закрепляет анкету пользователя в витрину для новичков.
 
     Копирует имя, возраст, пол, описание и вложение в отдельную таблицу —
-    после этого запись не зависит от users: анкету можно удалить, скрыть
-    или забанить пользователя, а витрина не изменится.
+    при показе проверяется, что пользователь существует и не забанен.
 
     slot — порядковый номер показа (0 = первая, 1 = вторая и так далее).
     Повторный вызов с тем же slot заменяет прежнюю закреплённую анкету.
@@ -1591,12 +1649,18 @@ async def unpin_onboarding_profile(slot: int) -> bool:
         return bool(cur.rowcount)
 
 
-async def get_onboarding_pins() -> list[dict]:
-    """Все закреплённые демо-анкеты по порядку слотов."""
+async def get_onboarding_pins(*, public: bool = False) -> list[dict]:
+    """Закреплённые демо-анкеты по порядку слотов."""
     async with aiosqlite.connect(config.db_path) as conn:
         conn.row_factory = aiosqlite.Row
         cur = await conn.execute(
-            "SELECT * FROM onboarding_pins ORDER BY slot ASC"
+            """
+            SELECT p.* FROM onboarding_pins AS p
+            LEFT JOIN users AS u ON u.user_id = p.source_user_id
+            WHERE NOT ? OR u.banned = 0
+            ORDER BY p.slot ASC
+            """,
+            (public,),
         )
         return [dict(row) for row in await cur.fetchall()]
 
