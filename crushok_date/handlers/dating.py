@@ -878,12 +878,9 @@ RESET_REACTIONS_NOTICE = (
 )
 
 
-NO_FACE_TEXT = (
-    "🙈 <b>На кружке не видно лица</b>\n\n"
-    "Мы посмотрели несколько кадров и не нашли лицо. Такие кружки "
-    "(ладонь, потолок, стена) в ленту не попадают.\n\n"
-    "Перезапиши: держи камеру на уровне глаз, при нормальном свете, "
-    "лицом к объективу."
+FACE_CHECK_HINT = (
+    "🔍 Не удалось автоматически распознать лицо. Проверь предпросмотр. "
+    "Если лицо хорошо видно, нажми «Всё верно». Иначе замени вложение."
 )
 
 # Бан за явную наготу — единственный автобан в боте. Порог уверенности
@@ -924,11 +921,7 @@ async def media_content_ok(
             return False
 
         if need_face and await video_notes.has_face(bot, file_id, photo=photo) is False:
-            notice = NO_FACE_TEXT
-            if photo or video:
-                notice = f"🙈 На {kind} не видно лица. Пришли другое {kind}, где хорошо видно твоё лицо."
-            await message.answer(notice, parse_mode="HTML")
-            return False
+            await message.answer(FACE_CHECK_HINT)
     finally:
         try:
             await status.delete()

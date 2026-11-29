@@ -6,6 +6,8 @@ import logging
 import os
 import shutil
 import tempfile
+import threading
+from pathlib import Path
 
 from aiogram import Bot
 from aiogram.types import Message
@@ -20,7 +22,7 @@ try:
     # В PyPI есть пустышка с именем «cv2» — она ставится по `pip install cv2`
     # и импортируется, но ничего не умеет. Проверяем, что перед нами
     # настоящий OpenCV, иначе на каждом кружке ловили бы AttributeError.
-    if not hasattr(cv2, "CascadeClassifier"):
+    if not hasattr(cv2, "FaceDetectorYN"):
         raise ImportError(
             "установлен неправильный пакет cv2. Выполните:\n"
             "  pip uninstall -y cv2\n"
@@ -62,54 +64,42 @@ async def send_circle(bot: Bot, chat_id: int, file_id: str, **kwargs):
 
 
 # ==========================================================================
-# ПРОВЕРКА ЛИЦА НА КРУЖКЕ
+# ПРОВЕРКА ЛИЦА В АНКЕТЕ
 # ==========================================================================
-#
-# Зачем: половина «анкет» — ладонь, потолок или стена. Такие кружки
-# бесполезны в ленте, а модерировать их вручную дорого.
-#
-# Как: из видео берём несколько кадров и ищем лицо каскадом Хаара — он
-# идёт в комплекте с OpenCV, работает на CPU за доли секунды и не требует
-# ни интернета, ни ключей. Ищем и анфас, и профиль: в кружке люди часто
-# сняты вполоборота.
-#
-# ВАЖНО: проверка отклоняет кружок, но НЕ банит. Детектор ошибается на
-# тёмных кадрах, в очках и масках, при сильном контровом свете. Отказ с
-# просьбой переснять — цена ошибки маленькая, бан — большая.
 
-_CASCADES: list = []
+# YuNet из OpenCV Zoo. Лицензия модели хранится рядом с ONNX-файлом.
+_MODEL = Path(__file__).resolve().parent / "media" / "face_check" / "face_detection_yunet_2023mar.onnx"
+_DETECTORS = threading.local()
 
 
 def face_check_available() -> bool:
     """Можно ли проверять лица в этом окружении."""
-    return cv2 is not None
+    return cv2 is not None and _MODEL.is_file()
 
 
-def _load_cascades() -> list:
-    """Загружает каскады один раз и держит в памяти."""
-    global _CASCADES
-
-    if _CASCADES or cv2 is None:
-        return _CASCADES
-
-    for name in ("haarcascade_frontalface_default.xml",
-                 "haarcascade_profileface.xml"):
-        path = os.path.join(cv2.data.haarcascades, name)
-        cascade = cv2.CascadeClassifier(path)
-        if not cascade.empty():
-            _CASCADES.append(cascade)
-        else:
-            logger.warning("Каскад %s не загрузился", name)
-
-    return _CASCADES
+def _get_detector():
+    detector = getattr(_DETECTORS, "yunet", None)
+    if detector is None:
+        # Размер входа меняется на каждом кадре, поэтому модель принадлежит потоку.
+        detector = cv2.FaceDetectorYN.create(str(_MODEL), "", (320, 320), 0.60)
+        _DETECTORS.yunet = detector
+    return detector
 
 
-def _frame_has_face(frame, cascades: list) -> bool:
-    gray = cv2.equalizeHist(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY))
-    return any(
-        len(cascade.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=5, minSize=(60, 60)))
-        for cascade in cascades
-    )
+def _frame_has_face(frame, detector) -> bool:
+    height, width = frame.shape[:2]
+    longest = max(width, height)
+    first_size = min(640, longest)
+    # Мелкие лица лучше видны на большем кадре, крупные планы — на меньшем.
+    sizes = (first_size, 320) if first_size > 320 else (first_size,)
+    for size in sizes:
+        dimensions = (max(1, round(width * size / longest)), max(1, round(height * size / longest)))
+        resized = frame if size == longest else cv2.resize(frame, dimensions, interpolation=cv2.INTER_AREA)
+        detector.setInputSize(dimensions)
+        _, faces = detector.detect(resized)
+        if faces is not None and len(faces) > 0:
+            return True
+    return False
 
 
 def _detect_in_file(path: str, frames: int, min_hits: int, photo: bool) -> bool | None:
@@ -118,50 +108,45 @@ def _detect_in_file(path: str, frames: int, min_hits: int, photo: bool) -> bool 
     Кадры берём равномерно по всей длине: человек может отвернуться в
     начале или в конце, но вряд ли за весь кружок ни разу не покажет лицо.
     """
-    cascades = _load_cascades()
-    if not cascades:
-        return None
-
+    detector = _get_detector()
     if photo:
         image = cv2.imread(path)
-        return _frame_has_face(image, cascades) if image is not None else None
+        return _frame_has_face(image, detector) if image is not None else None
 
     capture = cv2.VideoCapture(path)
-    if not capture.isOpened():
-        return None
-
     try:
+        if not capture.isOpened():
+            return None
         total = int(capture.get(cv2.CAP_PROP_FRAME_COUNT)) or 0
         if total <= 0:
             return None
 
-        step = max(1, total // frames)
+        count = min(max(1, frames), total)
+        min_hits = min(max(1, min_hits), count)
+        decoded = 0
         hits = 0
 
-        for index in range(0, total, step):
+        for sample in range(count):
+            index = (2 * sample + 1) * total // (2 * count)
             capture.set(cv2.CAP_PROP_POS_FRAMES, index)
             ok, frame = capture.read()
-            if not ok:
+            if not ok or frame is None:
                 continue
+            decoded += 1
 
-            if _frame_has_face(frame, cascades):
+            if _frame_has_face(frame, detector):
                 hits += 1
 
             if hits >= min_hits:
                 return True
 
-        return False
+        return False if decoded else None
     finally:
         capture.release()
 
 
 async def has_face(bot: Bot, file_id: str, *, photo: bool = False) -> bool | None:
-    """Есть ли лицо на кружке или фото. None — проверка невозможна.
-
-    None означает «не смогли проверить» (нет OpenCV, не скачалось видео,
-    битый файл) — в этом случае кружок пропускаем: лучше пропустить
-    сомнительный, чем заблокировать всем возможность создать анкету.
-    """
+    """Ищет лицо на фото, видео или кружке. None — проверка недоступна."""
     if not config.face_check_enabled:
         return None
 
@@ -170,6 +155,9 @@ async def has_face(bot: Bot, file_id: str, *, photo: bool = False) -> bool | Non
             "Проверка лица пропущена: не установлен opencv-python-headless (%s)",
             _CV2_ERROR,
         )
+        return None
+    if not _MODEL.is_file():
+        logger.warning("Проверка лица пропущена: файл модели YuNet не найден")
         return None
 
     tmp_dir = tempfile.mkdtemp(prefix="face_")

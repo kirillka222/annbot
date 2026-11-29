@@ -184,10 +184,9 @@ class Config:
         ]
     )
 
-    # ===== ПРОВЕРКА ЛИЦА НА КРУЖКЕ =====
-    # Кружок без лица (ладонь, потолок, стена) не пропускается в анкету.
-    # Требует пакета opencv-python-headless; без него проверка молча
-    # отключается и бот работает как раньше.
+    # ===== ПРОВЕРКА ЛИЦА В АНКЕТЕ =====
+    # Подсказка перед подтверждением фото, видео или кружка.
+    # Требует пакета opencv-python-headless и модели YuNet из media/face_check.
     face_check_enabled: bool = os.getenv("FACE_CHECK_ENABLED", "True").lower() == "true"
     # Сколько кадров смотреть и в скольких найти лицо, чтобы засчитать
     face_check_frames: int = int(os.getenv("FACE_CHECK_FRAMES", "8"))
