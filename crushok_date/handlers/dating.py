@@ -925,9 +925,8 @@ async def media_content_ok(
                 return False
             user_id = message.from_user.id
             reason = f"{kind.capitalize()} содержит откровенный контент, запрещённый правилами"
-            await db.set_banned(user_id, True)
-            await dating_db.set_ban_reason(user_id, reason)
-            await dating_db.set_active(user_id, False)
+            media_kind = "photo" if photo else "video" if video else "circle"
+            await dating_db.ban_for_media(user_id, reason, media_kind, file_id)
             logger.warning("Автобан за NSFW: пользователь %s, %s", user_id, kind)
 
             from handlers.premium import ban_notice_kb, ban_notice_text

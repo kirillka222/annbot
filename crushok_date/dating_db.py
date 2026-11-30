@@ -158,6 +158,8 @@ USER_COLUMNS = [
      "ALTER TABLE users ADD COLUMN teaser_notified_at INTEGER NOT NULL DEFAULT 0"),
     # Причина блокировки: показывается пользователю при попытке зайти
     ("ban_reason", "ALTER TABLE users ADD COLUMN ban_reason TEXT"),
+    ("ban_media_kind", "ALTER TABLE users ADD COLUMN ban_media_kind TEXT"),
+    ("ban_media_id", "ALTER TABLE users ADD COLUMN ban_media_id TEXT"),
 ]
 
 # Статусы модерации
@@ -220,6 +222,17 @@ async def init_dating_db() -> None:
             except Exception as e:  # колонка уже есть / гонка миграций
                 logger.debug("Миграция %s пропущена: %s", column, e)
 
+        await conn.execute(
+            """
+            CREATE TRIGGER IF NOT EXISTS clear_ban_media_on_unban
+            AFTER UPDATE OF banned ON users
+            WHEN OLD.banned = 1 AND NEW.banned = 0 AND OLD.ban_media_id IS NOT NULL
+            BEGIN
+                UPDATE users SET ban_media_kind = NULL, ban_media_id = NULL
+                 WHERE user_id = NEW.user_id;
+            END
+            """
+        )
         await conn.execute("CREATE INDEX IF NOT EXISTS idx_users_dating_feed ON users(gender, is_active, anketa_done, banned)")
         await conn.execute(
             "UPDATE users SET anketa_done = 0 WHERE video_note_id IS NULL AND dating_photo_id IS NULL AND dating_video_id IS NULL"
@@ -1780,6 +1793,21 @@ async def complaints_count(user_id: int) -> int:
         return row[0] if row else 0
 
 
+async def ban_for_media(user_id: int, reason: str, kind: str, file_id: str) -> None:
+    """Блокирует пользователя и сохраняет вложение для просмотра администратором."""
+    async with aiosqlite.connect(config.db_path) as conn:
+        await conn.execute(
+            """
+            UPDATE users
+               SET banned = 1, is_active = 0, ban_reason = ?,
+                   ban_media_kind = ?, ban_media_id = ?
+             WHERE user_id = ?
+            """,
+            (reason, kind, file_id, user_id),
+        )
+        await conn.commit()
+
+
 async def set_ban_reason(user_id: int, reason: str | None) -> None:
     """Сохраняет причину блокировки."""
     async with aiosqlite.connect(config.db_path) as conn:
@@ -1810,7 +1838,7 @@ async def banned_users(limit: int = 50, offset: int = 0) -> list[dict]:
             SELECT user_id, username, name, ban_reason, last_active
               FROM users
              WHERE banned = 1
-             ORDER BY COALESCE(last_active, 0) DESC
+             ORDER BY COALESCE(last_active, 0) DESC, user_id
              LIMIT ? OFFSET ?
             """,
             (limit, offset),

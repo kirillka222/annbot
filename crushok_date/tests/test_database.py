@@ -6,11 +6,13 @@ import unittest
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
+from aiogram.types import Chat, Message
 import aiosqlite
 import db
 import dating_db
 import economy
+from handlers import admin, dating
 from profile_visibility import delete_card_messages, track_card
 from config import config
 
@@ -31,6 +33,51 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
         for uid,gender,looking in [(1001,'male','female'),(1002,'female','male')]:
             await db.get_or_create_user(uid,None)
             await dating_db.save_profile(uid,'Тест',23,gender,looking,None,f'fake{uid}')
+
+    async def test_banlist_opens_exact_upload_or_saved_profile(self):
+        await db.set_banned(1001, True)
+        bot = object()
+        private_chat = Chat(id=9001, type="private")
+        message = Message(message_id=5, date=datetime.now(timezone.utc), chat=private_chat)
+        callback = SimpleNamespace(
+            from_user=SimpleNamespace(id=9001), message=message, answer=AsyncMock(),
+        )
+        with patch.object(admin.config, "admin_ids", [9001]), patch.object(
+            dating, "send_anketa_card", AsyncMock(),
+        ) as send_card:
+            for kind, field in (
+                ("photo", "dating_photo_id"),
+                ("video", "dating_video_id"),
+                ("circle", "video_note_id"),
+            ):
+                with self.subTest(kind=kind):
+                    await dating_db.ban_for_media(1002, "Правила", kind, f"rejected_{kind}")
+                    self.assertEqual((await dating_db.get_profile(1002))["video_note_id"], "fake1002")
+                    text, keyboard = await admin._banlist_page(0)
+                    self.assertIn("Заблокировано: 2", text)
+                    self.assertEqual(
+                        {button.callback_data for row in keyboard.inline_keyboard for button in row},
+                        {"banmedia:1001", "banmedia:1002"},
+                    )
+                    callback.data = "banmedia:1002"
+                    await admin.cb_ban_media(callback, bot)
+                    self.assertEqual(send_card.await_args.args[2], {field: f"rejected_{kind}"})
+                    self.assertIn("Вложение, вызвавшее автобан", send_card.await_args.args[3])
+
+            callback.data = "banmedia:1001"
+            await admin.cb_ban_media(callback, bot)
+            self.assertEqual(send_card.await_args.args[2]["video_note_id"], "fake1001")
+            self.assertIn("Сохранённая анкета", send_card.await_args.args[3])
+
+            await db.set_banned(1002, False)
+            await db.set_banned(1002, True)
+            self.assertIsNone((await db.get_user(1002))["ban_media_id"])
+
+            send_card.reset_mock()
+            callback.from_user.id = 4000
+            await admin.cb_ban_media(callback, bot)
+            send_card.assert_not_awaited()
+            callback.answer.assert_awaited_with("⛔ Нет доступа", show_alert=True)
 
     async def test_ban_hides_cards_for_existing_and_new_viewers(self):
         self.assertTrue(await dating_db.pin_onboarding_profile(0, 1002))

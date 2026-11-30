@@ -2850,83 +2850,113 @@ async def cb_wipe_db(callback: CallbackQuery) -> None:
 BANLIST_PAGE = 15
 
 
-def _banlist_kb(page: int, total: int) -> InlineKeyboardMarkup | None:
-    """Постраничная навигация. None — всё поместилось на одной странице."""
-    pages = (total + BANLIST_PAGE - 1) // BANLIST_PAGE
-    if pages <= 1:
-        return None
-
-    row = []
-    if page > 0:
-        row.append(InlineKeyboardButton(text="«", callback_data=f"banlist:{page - 1}"))
-    row.append(InlineKeyboardButton(
-        text=f"{page + 1}/{pages}", callback_data="banlist:noop"
-    ))
-    if page + 1 < pages:
-        row.append(InlineKeyboardButton(text="»", callback_data=f"banlist:{page + 1}"))
-
-    return InlineKeyboardMarkup(inline_keyboard=[row])
-
-
-async def _banlist_text(page: int) -> tuple[str, int]:
-    """Собирает страницу списка. Возвращает (текст, всего заблокированных)."""
+async def _banlist_page(page: int) -> tuple[str, InlineKeyboardMarkup | None]:
     total = await dating_db.banned_count()
-
     if not total:
-        return "✅ <b>Заблокированных нет</b>", 0
+        return "✅ <b>Заблокированных нет</b>", None
 
-    rows = await dating_db.banned_users(
-        limit=BANLIST_PAGE, offset=page * BANLIST_PAGE
-    )
+    pages = (total + BANLIST_PAGE - 1) // BANLIST_PAGE
+    page = min(page, pages - 1)
+    offset = page * BANLIST_PAGE
+    users = await dating_db.banned_users(limit=BANLIST_PAGE, offset=offset)
 
     lines = [f"🔨 <b>Заблокировано: {total}</b>", ""]
-
-    for i, row in enumerate(rows, start=page * BANLIST_PAGE + 1):
-        # ID даём моноширинным: по тапу копируется прямо в /unban
-        label = f"@{html.escape(row['username'])}" if row.get("username") else (
-            html.escape(row["name"]) if row.get("name") else "без имени"
-        )
-        reason = (
-            html.escape(row["ban_reason"]) if row.get("ban_reason") else "без причины"
-        )
-        lines.append(f"{i}. {label} — <code>{row['user_id']}</code>")
+    buttons = []
+    for i, user in enumerate(users, start=offset + 1):
+        label = _user_label(user)
+        user_id = user["user_id"]
+        reason = html.escape(user["ban_reason"] or "без причины")
+        lines.append(f"{i}. {html.escape(label)} — <code>{user_id}</code>")
         lines.append(f"    <i>{reason}</i>")
+        buttons.append(InlineKeyboardButton(
+            text=f"{i}. {label[:24]}", callback_data=f"banmedia:{user_id}",
+        ))
 
-    lines += ["", "Разблокировать: <code>/unban &lt;id&gt;</code>"]
-    return "\n".join(lines), total
+    keyboard = [buttons[i:i + 2] for i in range(0, len(buttons), 2)]
+    if pages > 1:
+        navigation = []
+        if page > 0:
+            navigation.append(InlineKeyboardButton(text="«", callback_data=f"banlist:{page - 1}"))
+        navigation.append(InlineKeyboardButton(text=f"{page + 1}/{pages}", callback_data="banlist:noop"))
+        if page + 1 < pages:
+            navigation.append(InlineKeyboardButton(text="»", callback_data=f"banlist:{page + 1}"))
+        keyboard.append(navigation)
+
+    lines.extend(["", "Выбери пользователя, чтобы открыть вложение.", "Разблокировать: <code>/unban &lt;id&gt;</code>"])
+    return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=keyboard)
 
 
 @router.message(Command("banlist"))
 async def cmd_banlist(message: Message) -> None:
-    """/banlist — кто заблокирован и за что."""
+    """/banlist — список заблокированных и просмотр их вложений."""
     if not _is_admin(message.from_user.id):
         return
 
-    text, total = await _banlist_text(0)
-    await message.answer(text, reply_markup=_banlist_kb(0, total), parse_mode="HTML")
+    text, keyboard = await _banlist_page(0)
+    await message.answer(text, reply_markup=keyboard, parse_mode="HTML")
 
 
-@router.callback_query(F.data.startswith("banlist:"))
+@router.callback_query(F.data.regexp(r"^banlist:(?:noop|[0-9]{1,9})$"))
 async def cb_banlist(callback: CallbackQuery) -> None:
-    if not _is_admin(callback.from_user.id):
-        await callback.answer()
+    await safe_answer(callback)
+    if not _is_admin(callback.from_user.id) or not isinstance(callback.message, Message):
         return
 
-    page_raw = callback.data.split(":", 1)[1]
-    if page_raw == "noop":
-        await callback.answer()
+    page = callback.data.split(":")[1]
+    if page == "noop":
         return
 
-    await callback.answer()
-    page = int(page_raw)
-    text, total = await _banlist_text(page)
-
+    text, keyboard = await _banlist_page(int(page))
     try:
-        await callback.message.edit_text(
-            text, reply_markup=_banlist_kb(page, total), parse_mode="HTML"
-        )
-    except Exception:
-        pass
+        await callback.message.edit_text(text, reply_markup=keyboard, parse_mode="HTML")
+    except TelegramBadRequest as exc:
+        if "message is not modified" not in str(exc).lower():
+            raise
+
+
+@router.callback_query(F.data.regexp(r"^banmedia:-?[0-9]{1,18}$"))
+async def cb_ban_media(callback: CallbackQuery, bot: Bot) -> None:
+    if not _is_admin(callback.from_user.id):
+        await safe_answer(callback, "⛔ Нет доступа", show_alert=True)
+        return
+    if not isinstance(callback.message, Message) or callback.message.chat.type != "private":
+        await safe_answer(callback, "Открой /banlist в личном чате с ботом.", show_alert=True)
+        return
+
+    user_id = int(callback.data.split(":")[1])
+    user = await db.get_user(user_id)
+    if not user or not user["banned"]:
+        await safe_answer(callback, "Пользователь больше не заблокирован.", show_alert=True)
+        return
+
+    from handlers.dating import format_profile, is_invalid_profile_media, send_anketa_card
+
+    media_field = {
+        "photo": "dating_photo_id", "video": "dating_video_id", "circle": "video_note_id",
+    }.get(user.get("ban_media_kind"))
+    evidence_id = user.get("ban_media_id")
+    reason = html.escape(user["ban_reason"] or user.get("reject_reason") or "без причины")
+    details = f"ID <code>{user_id}</code>\nПричина бана: {reason}"
+
+    if media_field and evidence_id:
+        profile = {media_field: evidence_id}
+        text = f"🔨 <b>Вложение, вызвавшее автобан</b>\n\n{details}"
+    else:
+        profile = dict(user)
+        if not dating_db.has_profile_media(profile):
+            profile["dating_photo_id"] = profile.get("photo_id")
+        if not dating_db.has_profile_media(profile):
+            await safe_answer(callback, "Вложение для этого бана не сохранилось.", show_alert=True)
+            return
+        text = format_profile(profile, header="🔨 <b>Сохранённая анкета</b>") + f"\n\n{details}"
+
+    await safe_answer(callback)
+    try:
+        await send_anketa_card(bot, callback.message.chat.id, profile, text)
+    except TelegramBadRequest as exc:
+        if not is_invalid_profile_media(exc):
+            raise
+        await callback.message.answer("⚠️ Telegram больше не может открыть это вложение.")
 
 
 # ==========================================================================
