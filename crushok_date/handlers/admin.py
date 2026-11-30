@@ -5,7 +5,7 @@ import time
 from datetime import datetime
 from aiogram import Bot, F, Router
 from aiogram.exceptions import TelegramBadRequest
-from aiogram.filters import Command
+from aiogram.filters import Command, CommandObject
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import Message, InlineKeyboardMarkup, InlineKeyboardButton, CallbackQuery
@@ -161,6 +161,7 @@ ADMIN_PANEL_TEXT = (
     "<code>/user id</code> или <code>/user @username</code> — карточка со статистикой\n"
     "<code>/deluser id</code> или <code>/deluser @username</code> — удалить\n"
     "<code>/circles</code> — все кружки · <code>/photos</code> — анкеты с фото\n"
+    "<code>/videos</code> — анкеты с видео\n"
     "<code>/stats</code> — общая статистика\n\n"
     "<code>/vipmail</code> — предпросмотр и отправка рассылки Premium\n"
     "<code>/createfake</code> — создать анкету бота · <code>/fakes</code> — управление\n\n"
@@ -172,9 +173,10 @@ def _admin_panel_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [InlineKeyboardButton(text="📊 Статистика", callback_data="admin_stats")],
+            [InlineKeyboardButton(text="📹 Все кружки", callback_data="acp:0")],
             [
-                InlineKeyboardButton(text="📹 Все кружки", callback_data="acp:0"),
                 InlineKeyboardButton(text="📷 Анкеты с фото", callback_data="app:0"),
+                InlineKeyboardButton(text="🎬 Анкеты с видео", callback_data="avp:0"),
             ],
             [InlineKeyboardButton(text="📌 Закреплённые", callback_data="acpinned")],
             [InlineKeyboardButton(text="🎭 Анкеты бота", callback_data="managed:list:0")],
@@ -226,9 +228,10 @@ async def admin_stats(callback: CallbackQuery) -> None:
 
     keyboard = InlineKeyboardMarkup(
         inline_keyboard=[
+            [InlineKeyboardButton(text="📹 Кружки", callback_data="acp:0")],
             [
-                InlineKeyboardButton(text="📹 Кружки", callback_data="acp:0"),
                 InlineKeyboardButton(text="📷 Анкеты с фото", callback_data="app:0"),
+                InlineKeyboardButton(text="🎬 Анкеты с видео", callback_data="avp:0"),
             ],
             [InlineKeyboardButton(text="🔗 Реферальные ссылки в био", callback_data="rbio:0")],
             [InlineKeyboardButton(text="« Назад", callback_data="admin_back")]
@@ -884,9 +887,10 @@ async def cmd_delete_all_circles(message: Message) -> None:
 def _stats_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
+            [InlineKeyboardButton(text="📹 Кружки", callback_data="acp:0")],
             [
-                InlineKeyboardButton(text="📹 Кружки", callback_data="acp:0"),
                 InlineKeyboardButton(text="📷 Анкеты с фото", callback_data="app:0"),
+                InlineKeyboardButton(text="🎬 Анкеты с видео", callback_data="avp:0"),
             ],
             [InlineKeyboardButton(text="🔗 Реферальные ссылки в био", callback_data="rbio:0")],
             [
@@ -947,7 +951,7 @@ async def _build_stats_text() -> str:
         "",
         "🪪 <b>Анкеты</b>",
         f"• Заполнено: <b>{ds['profiles']}</b> из {st['users_total']} ({anketa_rate}%)",
-        f"• Фотоанкет в базе: <b>{ds['photo_profiles']}</b>",
+        f"• Анкет с фото: <b>{ds['photo_profiles']}</b> · с видео: <b>{ds['video_profiles']}</b>",
         f"• Показываются: <b>{ds['profiles_active']}</b> · "
         f"скрыто: <b>{ds['profiles'] - ds['profiles_active']}</b>",
         f"• Парней: <b>{ds['profiles_male']}</b> · девушек: <b>{ds['profiles_female']}</b>",
@@ -1052,18 +1056,36 @@ async def cb_ref_bio_users(callback: CallbackQuery) -> None:
 
 
 # ==========================================================================
-# АНКЕТЫ С ФОТО (/photos)
+# АНКЕТЫ С ФОТО И ВИДЕО (/photos, /videos)
 # ==========================================================================
 
-async def _show_photo_profiles(message: Message, page: int, *, edit: bool = False) -> None:
+ADMIN_MEDIA_LISTS = {
+    "photo": ("📷", "фото", "app", "apv"),
+    "video": ("🎬", "видео", "avp", "avv"),
+}
+
+
+def _media_date(profile: dict) -> str:
+    if profile["media_added_at"] is not None:
+        return f"📅 Добавлено {_fmt_date(profile['media_added_at'])}"
+    return f"📅 Регистрация {_fmt_date(profile['created_at'])} (дата загрузки неизвестна)"
+
+
+async def _show_media_profiles(
+    message: Message, kind: str, page: int, oldest_first: bool = False, *, edit: bool = False,
+) -> None:
+    icon, label, list_callback, view_callback = ADMIN_MEDIA_LISTS[kind]
+    order = ":old" if oldest_first else ""
     page_size = max(1, min(config.admin_circles_per_page, 20))
-    total, page, profiles = await dating_db.admin_photo_profiles_page(page, page_size)
+    total, page, profiles = await dating_db.admin_media_profiles_page(
+        kind, page, page_size, oldest_first=oldest_first,
+    )
     pages = max(1, (total + page_size - 1) // page_size)
-    lines = ["📷 <b>Анкеты с фото</b>"]
+    lines = [f"{icon} <b>Анкеты с {label}</b>"]
     rows = []
 
     if not profiles:
-        lines += ["", "Анкет с фото пока нет."]
+        lines += ["", f"Анкет с {label} пока нет."]
     else:
         lines += [f"Всего: <b>{total}</b> · страница <b>{page + 1}/{pages}</b>", ""]
         for number, profile in enumerate(profiles, page * page_size + 1):
@@ -1078,18 +1100,24 @@ async def _show_photo_profiles(message: Message, page: int, *, edit: bool = Fals
                 status = "пользователь забанен"
             lines.append(f"{number}. <b>{esc(name)}</b>, {profile['age'] or '—'}{username}")
             lines.append(f"    ID <code>{user_id}</code> · {status}")
-            rows.append([
-                InlineKeyboardButton(text=f"📷 {number}. {name}", callback_data=f"apv:{user_id}:{page}")
-            ])
+            lines.append(f"    {_media_date(profile)}")
+            rows.append([InlineKeyboardButton(
+                text=f"{icon} {number}. {name}", callback_data=f"{view_callback}:{user_id}:{page}{order}",
+            )])
 
         if pages > 1:
             nav = []
             if page > 0:
-                nav.append(InlineKeyboardButton(text="⬅️", callback_data=f"app:{page - 1}"))
+                nav.append(InlineKeyboardButton(text="⬅️", callback_data=f"{list_callback}:{page - 1}{order}"))
             nav.append(InlineKeyboardButton(text=f"{page + 1}/{pages}", callback_data="acnoop"))
             if page + 1 < pages:
-                nav.append(InlineKeyboardButton(text="➡️", callback_data=f"app:{page + 1}"))
+                nav.append(InlineKeyboardButton(text="➡️", callback_data=f"{list_callback}:{page + 1}{order}"))
             rows.append(nav)
+
+        rows.append([InlineKeyboardButton(
+            text="Сначала новые" if oldest_first else "Сначала старые",
+            callback_data=f"{list_callback}:0" if oldest_first else f"{list_callback}:0:old",
+        )])
 
     rows.append([InlineKeyboardButton(text="« В админку", callback_data="admin_back")])
     text = "\n".join(lines)
@@ -1104,49 +1132,58 @@ async def _show_photo_profiles(message: Message, page: int, *, edit: bool = Fals
     await message.answer(text, reply_markup=keyboard, parse_mode="HTML")
 
 
-@router.message(Command("photos"))
-async def cmd_photos(message: Message) -> None:
+@router.message(Command("photos", "videos"))
+async def cmd_media_profiles(message: Message, command: CommandObject) -> None:
     if not _is_admin(message.from_user.id):
         await message.answer("⛔ У вас нет доступа к этой команде.")
         return
-    await _show_photo_profiles(message, 0)
+    await _show_media_profiles(message, "photo" if command.command == "photos" else "video", 0)
 
 
-@router.callback_query(F.data.regexp(r"^app:[0-9]{1,9}$"))
-async def cb_photos_page(callback: CallbackQuery) -> None:
+@router.callback_query(F.data.regexp(r"^(app|avp):[0-9]{1,9}(:old)?$"))
+async def cb_media_profiles_page(callback: CallbackQuery) -> None:
     if not _is_admin(callback.from_user.id):
         await safe_answer(callback, "⛔ Нет доступа", show_alert=True)
         return
     await safe_answer(callback)
-    await _show_photo_profiles(callback.message, int(callback.data.split(":")[1]), edit=True)
+    if isinstance(callback.message, Message):
+        prefix, page, *order = callback.data.split(":")
+        await _show_media_profiles(callback.message, "photo" if prefix == "app" else "video",
+                                   int(page), bool(order), edit=True)
 
 
-@router.callback_query(F.data.regexp(r"^apv:-?[0-9]{1,18}:[0-9]{1,9}$"))
-async def cb_photo_profile(callback: CallbackQuery, bot: Bot) -> None:
+@router.callback_query(F.data.regexp(r"^(apv|avv):-?[0-9]{1,18}:[0-9]{1,9}(:old)?$"))
+async def cb_media_profile(callback: CallbackQuery, bot: Bot) -> None:
     if not _is_admin(callback.from_user.id):
         await safe_answer(callback, "⛔ Нет доступа", show_alert=True)
         return
-    _, raw_user_id, page = callback.data.split(":")
+    if not isinstance(callback.message, Message):
+        await safe_answer(callback)
+        return
+    prefix, raw_user_id, page, *order = callback.data.split(":")
+    kind = "photo" if prefix == "apv" else "video"
+    _, label, list_callback, _ = ADMIN_MEDIA_LISTS[kind]
     user_id = int(raw_user_id)
     profile = await dating_db.get_profile(user_id)
-    if not profile or not profile["anketa_done"] or not profile["dating_photo_id"]:
-        await safe_answer(callback, "У этой анкеты больше нет фото.", show_alert=True)
-        await _show_photo_profiles(callback.message, int(page), edit=True)
+    if not profile or not profile["anketa_done"] or not profile[dating_db.ADMIN_MEDIA_FIELDS[kind]]:
+        await safe_answer(callback, f"У этой анкеты больше нет {label}.", show_alert=True)
+        await _show_media_profiles(callback.message, kind, int(page), bool(order), edit=True)
         return
 
     await safe_answer(callback)
     from handlers.dating import format_profile, is_invalid_profile_media, send_anketa_card
 
-    caption = f"{format_profile(profile)}\n\nID <code>{user_id}</code>"
+    caption = f"{format_profile(profile)}\n\nID <code>{user_id}</code>\n{_media_date(profile)}"
+    order_suffix = ":old" if order else ""
     keyboard = InlineKeyboardMarkup(inline_keyboard=[[
-        InlineKeyboardButton(text="« К списку", callback_data=f"app:{page}")
+        InlineKeyboardButton(text="« К списку", callback_data=f"{list_callback}:{page}{order_suffix}")
     ]])
     try:
         await send_anketa_card(bot, callback.message.chat.id, profile, caption, keyboard)
     except TelegramBadRequest as exc:
         if not is_invalid_profile_media(exc):
             raise
-        await callback.message.answer("⚠️ Фото недоступно.", reply_markup=keyboard)
+        await callback.message.answer(f"⚠️ Это {label} недоступно.", reply_markup=keyboard)
 
 
 # ==========================================================================

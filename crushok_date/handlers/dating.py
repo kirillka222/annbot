@@ -3052,7 +3052,7 @@ async def cmd_reset_tasks(message: Message) -> None:
 # неделю, а не за всё время: иначе таблица застынет, те кто пришёл первым
 # накопят лайков навсегда, и новичкам не подняться.
 #
-# В воскресенье трое первых получают премиум, счёт начинается заново.
+# По итогам недели премиум получают первые трое в каждой категории.
 
 MEDAL_FALLBACK = {1: "🥇", 2: "🥈", 3: "🥉"}
 
@@ -3082,33 +3082,40 @@ def top_time_left() -> str:
     return f"{hours} ч." if hours else "меньше часа"
 
 
-async def build_top_text(user_id: int) -> str:
-    """Шапка экрана топа: правила, призы и своё место."""
-    place, likes = await dating_db.top_place(user_id)
+TOP_GENDERS = {"female": "Девушки", "male": "Парни"}
+TOP_SIZE = 3
 
+
+def top_categories_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text=label, callback_data=f"top:{gender}:0")
+        for gender, label in TOP_GENDERS.items()
+    ]])
+
+
+async def build_top_text(user_id: int) -> str:
+    """Шапка экрана топа с правилами, призами и своим местом."""
+    ranking = await dating_db.top_position(user_id)
     text = (
         f"{pe(config.icon_cup, '🏆')} <b>Топ недели</b>\n\n"
-        "Место в таблице — по числу лайков, полученных за эту неделю.\n"
-        "В воскресенье подводим итоги и начинаем заново.\n\n"
+        "Парни и девушки соревнуются отдельно. Место зависит от числа лайков за неделю.\n\n"
+        "<b>Призы в каждой категории</b>\n"
         f"{medal(1)} 1 место — премиум на {config.top_prize_first} дн.\n"
         f"{medal(2)} 2 место — премиум на {config.top_prize_second} дн.\n"
         f"{medal(3)} 3 место — премиум на {config.top_prize_third} дн.\n\n"
         f"{pe(config.icon_timer, '⏳')} До конца недели: <b>{top_time_left()}</b>"
     )
 
-    if place:
-        mark = medal(place) if place <= 3 else "📍"
+    if ranking:
+        place = ranking["place"]
+        mark = medal(place) if place <= TOP_SIZE else "📍"
         text += (
-            f"\n\n<b>Твой топ</b>\n"
+            f"\n\n<b>Твой топ · {TOP_GENDERS[ranking['gender']]}</b>\n"
             f"{mark} Место: <b>{place}</b>\n"
-            f"{pe(config.icon_emoji_like, '❤️')} Лайков за неделю: <b>{likes}</b>"
+            f"{pe(config.icon_emoji_like, '❤️')} Лайков за неделю: <b>{ranking['likes']}</b>"
         )
     else:
-        text += (
-            "\n\n<i>Лайков за эту неделю пока нет — но неделя ещё идёт. "
-            "Чем живее кружок, тем охотнее ставят ❤️: перезапиши его, "
-            "если давно не менял.</i>"
-        )
+        text += "\n\n<i>Твоего места в топе пока нет.</i>"
 
     return text
 
@@ -3122,36 +3129,31 @@ async def cmd_top(message: Message, state: FSMContext, bot: Bot) -> None:
         await start_anketa_wizard(message, state)
         return
 
-    # Сразу за шапкой показываем первую анкету топа: ради кружка всё и
-    # затевалось, лишний экран с кнопкой «смотреть» тут только мешает
-    await send_html(bot, message.chat.id, await build_top_text(message.from_user.id))
-    await send_top_card(bot, message.chat.id, 0)
+    await send_html(
+        bot, message.chat.id, await build_top_text(message.from_user.id),
+        reply_markup=top_categories_kb(),
+    )
 
 
 @router.callback_query(F.data == "top:menu")
+@router.callback_query(F.data.regexp(r"^top:[0-9]+$"))
 async def cb_top_menu(callback: CallbackQuery, bot: Bot) -> None:
     await callback.answer()
-    await send_html(
-        bot, callback.message.chat.id,
-        await build_top_text(callback.from_user.id),
-    )
-    await send_top_card(bot, callback.message.chat.id, 0)
+    if isinstance(callback.message, Message):
+        await send_html(
+            bot, callback.message.chat.id, await build_top_text(callback.from_user.id),
+            reply_markup=top_categories_kb(),
+        )
 
 
-# Показываем только призовую тройку: дальше мест уже нет наград,
-# и листать десяток чужих кружков никто не станет.
-TOP_SIZE = 3
-
-
-async def send_top_card(bot: Bot, chat_id: int, index: int) -> None:
+async def send_top_card(bot: Bot, chat_id: int, gender: str, index: int) -> None:
     """Показывает одну анкету из топа с местом и числом лайков."""
-    top = await dating_db.top_by_likes(limit=TOP_SIZE)
+    top = await dating_db.top_by_likes(gender, limit=TOP_SIZE)
 
     if not top:
         await bot.send_message(
             chat_id,
-            "На этой неделе лайков ещё никто не получил.\n"
-            "Добавь анкету и стань первым в топе.",
+            "В этой категории за неделю ещё никто не получил лайков.",
             reply_markup=InlineKeyboardMarkup(inline_keyboard=[
                 [InlineKeyboardButton(text="« В топ", callback_data="top:menu")]
             ]),
@@ -3173,7 +3175,7 @@ async def send_top_card(bot: Bot, chat_id: int, index: int) -> None:
         header = f"{medal(place)} <b>{place} место</b>"
 
     text = (
-        format_profile(member, header=header)
+        format_profile(member, header=f"{header} · {TOP_GENDERS[gender]}")
         + f"\n\n{pe(config.icon_emoji_like, '❤️')} Лайков за неделю: "
           f"<b>{member['likes']}</b>"
     )
@@ -3182,14 +3184,17 @@ async def send_top_card(bot: Bot, chat_id: int, index: int) -> None:
     # чтобы человек не оставался в тупике с одной прочитанной карточкой
     if index + 1 < len(top):
         button = InlineKeyboardButton(
-            text="Далее", callback_data=f"top:{index + 1}"
+            text="Далее", callback_data=f"top:{gender}:{index + 1}"
         )
     else:
         button = InlineKeyboardButton(
             text="« Вернуться в меню", callback_data="dating_menu"
         )
 
-    keyboard = InlineKeyboardMarkup(inline_keyboard=[[button]])
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [button],
+        [InlineKeyboardButton(text="« К категориям", callback_data="top:menu")],
+    ])
     try:
         await send_anketa_card(bot, chat_id, member, text, keyboard, public=True)
     except TelegramBadRequest as exc:
@@ -3202,34 +3207,29 @@ async def send_top_card(bot: Bot, chat_id: int, index: int) -> None:
 @router.callback_query(F.data == "top:me")
 async def cb_top_me(callback: CallbackQuery, bot: Bot) -> None:
     """Моё место в таблице."""
-    user_id = callback.from_user.id
-    place, likes = await dating_db.top_place(user_id)
-
-    if not place:
-        await callback.answer(
-            "Лайков за эту неделю пока нет", show_alert=True
-        )
+    if not isinstance(callback.message, Message):
+        await callback.answer()
+        return
+    ranking = await dating_db.top_position(callback.from_user.id)
+    if not ranking:
+        await callback.answer("Твоего места в топе пока нет.", show_alert=True)
         return
 
     await callback.answer()
-
-    total = await dating_db.top_participants()
-    mark = medal(place) if place <= 3 else "📍"
+    place = ranking["place"]
+    likes = ranking["likes"]
+    gender = ranking["gender"]
+    total = ranking["participants"]
+    mark = medal(place) if place <= TOP_SIZE else "📍"
 
     if place == 1:
-        tail = (
-            f"Ты первый. Продержись до воскресенья — и премиум "
-            f"на {config.top_prize_first} дн. твой."
-        )
-    elif place <= 3:
-        tail = "Ты в призах. До первого места рукой подать."
+        tail = f"Если удержишь первое место, получишь премиум на {config.top_prize_first} дн."
+    elif place <= TOP_SIZE:
+        tail = "Ты в призовой тройке."
     else:
-        top3 = await dating_db.top_by_likes(limit=TOP_SIZE)
-        need = (top3[2]["likes"] - likes + 1) if len(top3) > 2 else 1
-        tail = (
-            f"До призовой тройки не хватает <b>{max(1, need)}</b> лайков. "
-            "Кружок решает: перезапиши поживее, если давно не менял."
-        )
+        leaders = await dating_db.top_by_likes(gender, limit=TOP_SIZE)
+        need = leaders[-1]["likes"] - likes + 1 if len(leaders) == TOP_SIZE else 1
+        tail = f"До призовой тройки не хватает <b>{max(1, need)}</b> лайков."
 
     await send_html(
         bot, callback.message.chat.id,
@@ -3238,69 +3238,42 @@ async def cb_top_me(callback: CallbackQuery, bot: Bot) -> None:
         f"{pe(config.icon_timer, '⏳')} До конца недели: "
         f"<b>{top_time_left()}</b>\n\n" + tail,
         reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="🏆 Смотреть топ", callback_data="top:0")],
+            [InlineKeyboardButton(text="🏆 Смотреть топ", callback_data=f"top:{gender}:0")],
             [InlineKeyboardButton(text="« В топ", callback_data="top:menu")],
         ]),
     )
 
 
-@router.callback_query(F.data.startswith("top:"))
+@router.callback_query(F.data.regexp(r"^top:(female|male):[0-9]+$"))
 async def cb_top_page(callback: CallbackQuery, bot: Bot) -> None:
-    """Листание топа. Каждая карточка — новым сообщением."""
-    try:
-        index = int(callback.data.split(":", 1)[1])
-    except ValueError:
-        await callback.answer()
+    """Листает выбранную категорию топа."""
+    await callback.answer()
+    if not isinstance(callback.message, Message):
         return
 
-    await callback.answer()
+    _, gender, index = callback.data.split(":")
+    if int(index) > 0:
+        try:
+            await callback.message.edit_reply_markup(reply_markup=None)
+        except TelegramAPIError:
+            pass
 
-    try:
-        await callback.message.edit_reply_markup(reply_markup=None)
-    except Exception:
-        pass
-
-    await send_top_card(bot, callback.message.chat.id, index)
+    await send_top_card(bot, callback.message.chat.id, gender, int(index))
 
 
 async def top_finish_tick(bot: Bot) -> int:
-    """Подводит итоги прошедшей недели и выдаёт премиум призёрам.
-
-    Защита от повторной выдачи — в базе: место в неделе можно наградить
-    только один раз, поэтому перезапуск бота ничего не задвоит.
-    """
+    """Выдаёт недельные призы обеим категориям и сообщает победителям."""
     previous = dating_db.current_season() - 1
+    prizes = (config.top_prize_first, config.top_prize_second, config.top_prize_third)
+    awarded = await dating_db.award_top_season(previous, prizes)
 
-    if await dating_db.top_season_awarded(previous):
-        return 0
-
-    top = await dating_db.top_by_likes(limit=3, season=previous)
-    if not top:
-        return 0
-
-    prizes = {
-        1: config.top_prize_first,
-        2: config.top_prize_second,
-        3: config.top_prize_third,
-    }
-    awarded = 0
-
-    for index, member in enumerate(top, start=1):
-        days = prizes.get(index, 0)
-        if days <= 0:
-            continue
-
-        user_id = member["user_id"]
-        if not await dating_db.top_award(previous, index, user_id, days):
-            continue
-
-        await economy.grant_premium(user_id, days)
-        awarded += 1
+    for member in awarded:
+        user_id, place, days = member["user_id"], member["place"], member["days"]
 
         try:
             await send_html(
                 bot, user_id,
-                f"{medal(index)} <b>{index} место в топе недели!</b>\n\n"
+                f"{medal(place)} <b>{place} место в топе недели · {TOP_GENDERS[member['gender']]}</b>\n\n"
                 f"Лайков за неделю: <b>{member['likes']}</b>\n"
                 f"Награда: премиум на <b>{days} дн.</b> — уже активирован.\n\n"
                 "Новая неделя началась — счёт с нуля у всех.",
@@ -3314,6 +3287,6 @@ async def top_finish_tick(bot: Bot) -> int:
         await asyncio.sleep(0.05)
 
     if awarded:
-        logger.info("Топ: неделя %s закрыта, награждено %s", previous, awarded)
+        logger.info("Топ: неделя %s закрыта, награждено %s", previous, len(awarded))
 
-    return awarded
+    return len(awarded)

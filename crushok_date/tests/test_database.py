@@ -34,6 +34,107 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
             await db.get_or_create_user(uid,None)
             await dating_db.save_profile(uid,'Тест',23,gender,looking,None,f'fake{uid}')
 
+    async def test_weekly_top_separates_genders_and_keeps_all_media(self):
+        for user_id, gender, media in (
+            (1003, "female", {"dating_photo_id": "photo"}),
+            (1004, "female", {"dating_video_id": "video"}),
+            (1005, "male", {"dating_video_id": "male_video"}),
+        ):
+            await db.get_or_create_user(user_id, None)
+            await dating_db.save_profile(user_id, "Тест", 22, gender, "any", None, **media)
+        for user_id in (1001, 1002, 1003, 1004, 1005):
+            await dating_db.add_like(2001, user_id)
+        await dating_db.add_like(2002, 1005)
+
+        girls = await dating_db.top_by_likes("female")
+        boys = await dating_db.top_by_likes("male")
+        self.assertEqual([row["user_id"] for row in girls], [1002, 1003, 1004])
+        self.assertEqual([row["user_id"] for row in boys], [1005, 1001])
+        self.assertEqual(girls[0]["video_note_id"], "fake1002")
+        self.assertEqual(girls[1]["dating_photo_id"], "photo")
+        self.assertEqual(girls[2]["dating_video_id"], "video")
+        rank = await dating_db.top_position(1001)
+        self.assertEqual((rank["place"], rank["participants"]), (2, 2))
+
+        await db.set_banned(1002, True)
+        self.assertEqual((await dating_db.top_position(1003))["place"], 1)
+        self.assertIsNone(await dating_db.top_position(1002))
+
+        bot = object()
+        message = Message(
+            message_id=5, date=datetime.now(timezone.utc), chat=Chat(id=1001, type="private"),
+        )
+        callback = SimpleNamespace(data="top:female:0", message=message, answer=AsyncMock())
+        with patch.object(dating, "send_anketa_card", AsyncMock()) as send_card:
+            await dating.cb_top_page(callback, bot)
+            card = send_card.await_args.args
+            self.assertEqual(card[2]["dating_photo_id"], "photo")
+            self.assertEqual(card[4].inline_keyboard[0][0].callback_data, "top:female:1")
+
+        season = dating_db.current_season()
+        results = await asyncio.gather(
+            dating_db.award_top_season(season, (7, 3, 1)),
+            dating_db.award_top_season(season, (7, 3, 1)),
+        )
+        self.assertEqual(sorted(map(len, results)), [0, 4])
+        winners = next(result for result in results if result)
+        self.assertEqual({row["user_id"] for row in winners if row["place"] == 1}, {1003, 1005})
+        winning_profile = await dating_db.get_profile(1003)
+        self.assertGreaterEqual(winning_profile["premium_until"], int(time.time()) + 7 * 86400 - 1)
+
+    async def test_legacy_top_awards_are_not_reissued_after_migration(self):
+        season = dating_db.current_season()
+        async with aiosqlite.connect(config.db_path) as conn:
+            await conn.execute("DROP TABLE top_awards")
+            await conn.execute(
+                "CREATE TABLE top_awards (season INT, place INT, user_id INT, days INT, created_at INT,"
+                " PRIMARY KEY (season, place))"
+            )
+            await conn.execute("INSERT INTO top_awards VALUES (?, 1, 1002, 7, 100)", (season,))
+            await conn.commit()
+        await dating_db.add_like(1002, 1001)
+        await dating_db.init_dating_db()
+        self.assertEqual(await dating_db.award_top_season(season, (7, 3, 1)), [])
+        self.assertEqual((await dating_db.get_profile(1001))["premium_until"], 0)
+
+    async def test_admin_media_lists_use_upload_date_and_open_video(self):
+        for user_id in (1003, 1004):
+            await db.get_or_create_user(user_id, None)
+        with patch.object(dating_db.time, "time", return_value=400):
+            await dating_db.save_profile(1004, "Видео", 22, "male", "any", None, dating_video_id="video")
+        await dating_db.save_profile(1003, "Фото", 22, "female", "any", None, dating_photo_id="old")
+        with patch.object(dating_db.time, "time", return_value=300):
+            await dating_db.replace_profile_media(1001, dating_video_id="old_video")
+        with patch.object(dating_db.time, "time", return_value=500):
+            await dating_db.replace_profile_media(1002, dating_photo_id="new_photo")
+        async with aiosqlite.connect(config.db_path) as conn:
+            await conn.execute("UPDATE users SET last_active = 999, created_at = 100, media_added_at = NULL WHERE user_id = 1003")
+            await conn.commit()
+
+        for kind, newest in (("photo", 1002), ("video", 1004)):
+            total, _, rows = await dating_db.admin_media_profiles_page(kind, 0, 10)
+            _, _, old_first = await dating_db.admin_media_profiles_page(kind, 0, 10, oldest_first=True)
+            self.assertEqual(total, 2)
+            self.assertEqual(rows[0]["user_id"], newest)
+            self.assertEqual(rows, list(reversed(old_first)))
+        self.assertIn("дата загрузки неизвестна", admin._media_date(await dating_db.get_profile(1003)))
+        self.assertIn("Добавлено", admin._media_date(await dating_db.get_profile(1004)))
+
+        bot = object()
+        message = Message(
+            message_id=5, date=datetime.now(timezone.utc), chat=Chat(id=9001, type="private"),
+        )
+        callback = SimpleNamespace(data="avv:1004:0:old", message=message,
+                                   from_user=SimpleNamespace(id=9001), answer=AsyncMock())
+        with patch.object(admin.config, "admin_ids", [9001]), patch.object(
+            dating, "send_anketa_card", AsyncMock(),
+        ) as send_card:
+            await admin.cb_media_profile(callback, bot)
+            card = send_card.await_args.args
+            self.assertEqual(card[2]["dating_video_id"], "video")
+            self.assertIn("Добавлено", card[3])
+            self.assertEqual(card[4].inline_keyboard[0][0].callback_data, "avp:0:old")
+
     async def test_banlist_opens_exact_upload_or_saved_profile(self):
         await db.set_banned(1001, True)
         bot = object()

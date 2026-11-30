@@ -100,6 +100,14 @@ async def is_premium(user_id: int) -> bool:
     return await get_premium_until(user_id) > int(time.time())
 
 
+async def extend_premium(conn: aiosqlite.Connection, user_id: int, days: int, now: int) -> None:
+    """Продлевает премиум в транзакции вызывающего кода."""
+    await conn.execute(
+        "UPDATE users SET premium_until = MAX(COALESCE(premium_until, 0), ?) + ? WHERE user_id = ?",
+        (now, days * DAY, user_id),
+    )
+
+
 async def grant_premium(user_id: int, days: int, *, charge_id: str | None = None) -> int:
     """Выдаёт или продлевает премиум. Возвращает 0 для уже обработанной оплаты."""
     now = int(time.time())
@@ -111,11 +119,7 @@ async def grant_premium(user_id: int, days: int, *, charge_id: str | None = None
             )
             if not payment.rowcount:
                 return 0
-        await conn.execute(
-            "UPDATE users SET premium_until = MAX(COALESCE(premium_until, 0), ?) + ? "
-            "WHERE user_id = ?",
-            (now, days * DAY, user_id),
-        )
+        await extend_premium(conn, user_id, days, now)
         cur = await conn.execute("SELECT premium_until FROM users WHERE user_id = ?", (user_id,))
         row = await cur.fetchone()
         await conn.commit()

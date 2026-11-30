@@ -14,6 +14,7 @@ import time
 
 import aiosqlite
 
+import economy
 from config import config
 from db import MANAGED_PROFILE_ID_CEILING
 from validators import split_bio_links
@@ -91,16 +92,6 @@ CREATE TABLE IF NOT EXISTS dating_complaints (
     created_at  INTEGER NOT NULL
 );
 
--- Кому уже выдали приз за неделю: защита от повторной выдачи
-CREATE TABLE IF NOT EXISTS top_awards (
-    season     INTEGER NOT NULL,
-    place      INTEGER NOT NULL,
-    user_id    INTEGER NOT NULL,
-    days       INTEGER NOT NULL,
-    created_at INTEGER NOT NULL,
-    PRIMARY KEY (season, place)
-);
-
 CREATE TABLE IF NOT EXISTS circle_source_events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     user_id INTEGER NOT NULL,
@@ -112,6 +103,7 @@ CREATE TABLE IF NOT EXISTS circle_source_events (
 );
 CREATE INDEX IF NOT EXISTS idx_circle_source_events_user ON circle_source_events(user_id);
 CREATE INDEX IF NOT EXISTS idx_dating_likes_to ON dating_likes (to_id, seen);
+CREATE INDEX IF NOT EXISTS idx_dating_likes_created_at ON dating_likes (created_at);
 CREATE INDEX IF NOT EXISTS idx_dating_seen_viewer ON dating_seen (viewer_id);
 """
 
@@ -131,6 +123,18 @@ CREATE TABLE IF NOT EXISTS onboarding_pins (
 );
 """
 
+TOP_AWARDS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS top_awards (
+    season     INTEGER NOT NULL,
+    gender     TEXT NOT NULL,
+    place      INTEGER NOT NULL,
+    user_id    INTEGER NOT NULL,
+    days       INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (season, gender, place)
+)
+"""
+
 # Колонки, которые дополняют существующую таблицу users
 USER_COLUMNS = [
     ("managed_by", "ALTER TABLE users ADD COLUMN managed_by INTEGER"),
@@ -139,6 +143,7 @@ USER_COLUMNS = [
     ("video_note_id", "ALTER TABLE users ADD COLUMN video_note_id TEXT"),
     ("dating_photo_id", "ALTER TABLE users ADD COLUMN dating_photo_id TEXT"),
     ("dating_video_id", "ALTER TABLE users ADD COLUMN dating_video_id TEXT"),
+    ("media_added_at", "ALTER TABLE users ADD COLUMN media_added_at INTEGER"),
     ("is_active", "ALTER TABLE users ADD COLUMN is_active INTEGER NOT NULL DEFAULT 1"),
     ("anketa_done", "ALTER TABLE users ADD COLUMN anketa_done INTEGER NOT NULL DEFAULT 0"),
     ("last_active", "ALTER TABLE users ADD COLUMN last_active INTEGER"),
@@ -180,6 +185,20 @@ async def init_dating_db() -> None:
     """Создаёт таблицы знакомств и добавляет недостающие колонки в users."""
     async with aiosqlite.connect(config.db_path) as conn:
         await conn.executescript(DATING_SCHEMA)
+        await conn.execute("BEGIN IMMEDIATE")
+        await conn.execute(TOP_AWARDS_SCHEMA)
+        await conn.execute("CREATE TABLE IF NOT EXISTS top_awarded_seasons (season INTEGER PRIMARY KEY)")
+        cur = await conn.execute("PRAGMA table_info(top_awards)")
+        if "gender" not in {column[1] for column in await cur.fetchall()}:
+            await conn.execute("ALTER TABLE top_awards RENAME TO top_awards_legacy")
+            await conn.execute(TOP_AWARDS_SCHEMA)
+            await conn.execute(
+                "INSERT INTO top_awards (season, gender, place, user_id, days, created_at) "
+                "SELECT season, 'all', place, user_id, days, created_at FROM top_awards_legacy"
+            )
+            await conn.execute("DROP TABLE top_awards_legacy")
+        await conn.execute("INSERT OR IGNORE INTO top_awarded_seasons SELECT DISTINCT season FROM top_awards")
+        await conn.commit()
         await conn.execute(ONBOARDING_PINS_SCHEMA)
         cur = await conn.execute("PRAGMA table_info(onboarding_pins)")
         pin_columns = {row[1] for row in await cur.fetchall()}
@@ -277,7 +296,7 @@ async def get_profile(user_id: int) -> dict | None:
             """
             SELECT user_id, username, name, age, gender, looking_for, city, bio,
                    video_note_id, dating_photo_id, dating_video_id, is_active, anketa_done, banned, priority, managed_by,
-                   COALESCE(premium_until, 0) AS premium_until,
+                   COALESCE(premium_until, 0) AS premium_until, media_added_at, created_at,
                    COALESCE(moderation, 'approved') AS moderation, reject_reason, moderation_revision
             FROM users WHERE user_id = ?
             """,
@@ -315,6 +334,7 @@ async def save_profile(
         raise ValueError("Для обычной анкеты нужен ID пользователя")
     status = MOD_PENDING if config.moderation_enabled and managed_by is None else MOD_APPROVED
 
+    now = int(time.time())
     async with aiosqlite.connect(config.db_path) as conn:
         if user_id is None:
             while True:
@@ -322,7 +342,7 @@ async def save_profile(
                 inserted = await conn.execute(
                     "INSERT INTO users (user_id, is_seed, created_at, managed_by) "
                     "VALUES (?, 1, ?, ?) ON CONFLICT(user_id) DO NOTHING",
-                    (user_id, int(time.time()), managed_by),
+                    (user_id, now, managed_by),
                 )
                 if inserted.rowcount:
                     break
@@ -333,14 +353,14 @@ async def save_profile(
                SET name = ?, age = ?, gender = ?, looking_for = ?, city = NULL,
                    bio = ?, video_note_id = ?, dating_photo_id = ?, dating_video_id = ?, anketa_done = 1,
                    is_active = CASE WHEN managed_by IS NULL THEN 1 ELSE is_active END,
-                   last_active = ?, moderation = ?, moderated_at = NULL,
+                   last_active = ?, media_added_at = ?, moderation = ?, moderated_at = NULL,
                    moderation_revision = moderation_revision + 1,
                    reject_reason = NULL
              WHERE user_id = ? AND (managed_by IS NOT NULL) = ?
             """,
             (
                 name, age, gender, looking_for, bio, video_note_id, dating_photo_id, dating_video_id,
-                int(time.time()), status, user_id, managed_by is not None,
+                now, now, status, user_id, managed_by is not None,
             ),
         )
         await conn.commit()
@@ -510,13 +530,13 @@ async def replace_profile_media(
     async with aiosqlite.connect(config.db_path) as conn:
         cur = await conn.execute(
             """
-            UPDATE users SET video_note_id = ?, dating_photo_id = ?, dating_video_id = ?,
+            UPDATE users SET video_note_id = ?, dating_photo_id = ?, dating_video_id = ?, media_added_at = ?,
                              is_active = CASE WHEN moderation = ? THEN 1 ELSE is_active END,
                              moderation = ?, moderated_at = NULL, reject_reason = NULL,
                              moderation_revision = moderation_revision + 1
             WHERE user_id = ? AND anketa_done = 1
             """,
-            (video_note_id, dating_photo_id, dating_video_id, MOD_REJECTED, status, user_id),
+            (video_note_id, dating_photo_id, dating_video_id, int(time.time()), MOD_REJECTED, status, user_id),
         )
         await conn.commit()
         return bool(cur.rowcount)
@@ -527,6 +547,7 @@ async def clear_profile_media(user_id: int) -> None:
         await conn.execute(
             """
             UPDATE users SET video_note_id = NULL, dating_photo_id = NULL, dating_video_id = NULL,
+                             media_added_at = NULL,
                              anketa_done = 0, is_active = 0
             WHERE user_id = ?
             """,
@@ -578,7 +599,7 @@ async def delete_profile(user_id: int) -> None:
             UPDATE users
                SET name = NULL, age = NULL, gender = NULL, looking_for = 'any',
                    city = NULL, bio = NULL, video_note_id = NULL, dating_photo_id = NULL, dating_video_id = NULL,
-                   anketa_done = 0, is_active = 0
+                   anketa_done = 0, is_active = 0, media_added_at = NULL
              WHERE user_id = ?
             """,
             (user_id,),
@@ -1480,95 +1501,51 @@ def season_ends_at(season: int | None = None) -> int:
     return ((season if season is not None else current_season()) + 1) * WEEK
 
 
-async def top_by_likes(limit: int = 3, season: int | None = None) -> list[dict]:
-    """Топ анкет по лайкам за неделю.
+_TOP_RANKING = """
+WITH eligible AS (
+    SELECT u.user_id, u.username, u.name, u.age, u.gender, u.bio,
+           u.video_note_id, u.dating_photo_id, u.dating_video_id, u.premium_until,
+           COUNT(*) AS likes, MAX(l.created_at) AS last_like
+      FROM dating_likes l
+      JOIN users u ON u.user_id = l.to_id
+     WHERE l.created_at >= ? AND l.created_at < ?
+       AND u.gender IN ('female', 'male')
+       AND u.banned = 0 AND u.anketa_done = 1 AND u.is_active = 1
+       AND (NULLIF(u.video_note_id, '') IS NOT NULL OR NULLIF(u.dating_photo_id, '') IS NOT NULL
+            OR NULLIF(u.dating_video_id, '') IS NOT NULL)
+       AND COALESCE(u.moderation, 'approved') = 'approved'
+     GROUP BY u.user_id
+), ranked AS (
+    SELECT *,
+           ROW_NUMBER() OVER (PARTITION BY gender ORDER BY likes DESC, last_like ASC, user_id ASC) AS place,
+           COUNT(*) OVER (PARTITION BY gender) AS participants
+      FROM eligible
+)
+"""
 
-    Считаем только лайки этой недели: иначе таблица застынет — те, кто
-    пришёл первым, накопят лайков навсегда, и новичкам не подняться.
 
-    При равенстве лайков выше тот, кто набрал их раньше: место всегда
-    определено однозначно, ничьих в таблице не бывает.
-    """
-    start = season_starts_at(season)
-    end = season_ends_at(season)
-
+async def top_by_likes(gender: str, limit: int = 3, season: int | None = None) -> list[dict]:
+    """Лидеры выбранной категории по лайкам за неделю."""
     async with aiosqlite.connect(config.db_path) as conn:
         conn.row_factory = aiosqlite.Row
-        cur = await conn.execute(
-            """
-            SELECT u.user_id, u.username, u.name, u.age, u.gender, u.bio,
-                   u.video_note_id, u.dating_photo_id, u.dating_video_id, u.premium_until,
-                   COUNT(*) AS likes,
-                   MAX(l.created_at) AS last_like
-              FROM dating_likes l
-              JOIN users u ON u.user_id = l.to_id
-             WHERE l.created_at >= ? AND l.created_at < ?
-               AND u.banned = 0
-               AND u.anketa_done = 1
-               AND (u.video_note_id IS NOT NULL OR u.dating_photo_id IS NOT NULL OR u.dating_video_id IS NOT NULL)
-               AND COALESCE(u.moderation, 'approved') = 'approved'
-             GROUP BY l.to_id
-             ORDER BY likes DESC, last_like ASC
-             LIMIT ?
-            """,
-            (start, end, limit),
+        cursor = await conn.execute(
+            _TOP_RANKING + "SELECT * FROM ranked WHERE gender = ? AND place <= ? ORDER BY place",
+            (season_starts_at(season), season_ends_at(season), gender, limit),
         )
-        return [dict(row) for row in await cur.fetchall()]
+        return [dict(row) for row in await cursor.fetchall()]
 
 
-async def top_place(user_id: int, season: int | None = None) -> tuple[int, int]:
-    """(место в топе, лайков за неделю). Место 0 — лайков пока нет.
-
-    Считаем по всей таблице, а не только по первой десятке: человеку важно
-    видеть своё место, даже если он двадцатый.
-    """
-    start = season_starts_at(season)
-    end = season_ends_at(season)
-
+async def top_position(user_id: int) -> dict | None:
+    """Позиция и число участников в категории пользователя."""
+    season = current_season()
     async with aiosqlite.connect(config.db_path) as conn:
-        cur = await conn.execute(
-            "SELECT COUNT(*), MAX(created_at) FROM dating_likes "
-            " WHERE to_id = ? AND created_at >= ? AND created_at < ?",
-            (user_id, start, end),
+        conn.row_factory = aiosqlite.Row
+        cursor = await conn.execute(
+            _TOP_RANKING + "SELECT * FROM ranked WHERE user_id = ?",
+            (season_starts_at(season), season_ends_at(season), user_id),
         )
-        row = await cur.fetchone()
-        likes, last_like = (row[0] or 0), (row[1] or 0)
-
-        if not likes:
-            return 0, 0
-
-        cur = await conn.execute(
-            """
-            SELECT COUNT(*) FROM (
-                SELECT l.to_id, COUNT(*) AS c, MAX(l.created_at) AS last_like
-                  FROM dating_likes l
-                  JOIN users u ON u.user_id = l.to_id
-                 WHERE l.created_at >= ? AND l.created_at < ?
-                   AND u.banned = 0 AND u.anketa_done = 1
-                   AND (u.video_note_id IS NOT NULL OR u.dating_photo_id IS NOT NULL OR u.dating_video_id IS NOT NULL)
-                 GROUP BY l.to_id
-                HAVING c > ? OR (c = ? AND last_like < ?)
-            )
-            """,
-            (start, end, likes, likes, last_like),
-        )
-        row = await cur.fetchone()
-        return (row[0] if row else 0) + 1, likes
-
-
-async def top_participants(season: int | None = None) -> int:
-    """Сколько анкет вообще получили лайки за неделю."""
-    start = season_starts_at(season)
-    end = season_ends_at(season)
-
-    async with aiosqlite.connect(config.db_path) as conn:
-        cur = await conn.execute(
-            "SELECT COUNT(DISTINCT to_id) FROM dating_likes "
-            " WHERE created_at >= ? AND created_at < ?",
-            (start, end),
-        )
-        row = await cur.fetchone()
-        return row[0] if row else 0
+        row = await cursor.fetchone()
+        return dict(row) if row else None
 
 
 async def is_profile_blocked(profile_id: int) -> bool:
@@ -1678,26 +1655,36 @@ async def get_onboarding_pins(*, public: bool = False) -> list[dict]:
         return [dict(row) for row in await cur.fetchall()]
 
 
-async def top_award(season: int, place: int, user_id: int, days: int) -> bool:
-    """Фиксирует приз за место. False — за это место уже награждали."""
+async def award_top_season(season: int, prizes: tuple[int, ...]) -> list[dict]:
+    """Атомарно выдаёт призы обеим категориям. Старые итоги сохраняются."""
     async with aiosqlite.connect(config.db_path) as conn:
-        cur = await conn.execute(
-            "INSERT OR IGNORE INTO top_awards "
-            " (season, place, user_id, days, created_at) VALUES (?, ?, ?, ?, ?)",
-            (season, place, user_id, days, int(time.time())),
+        conn.row_factory = aiosqlite.Row
+        await conn.execute("BEGIN IMMEDIATE")
+        cursor = await conn.execute("SELECT 1 FROM top_awarded_seasons WHERE season = ?", (season,))
+        if await cursor.fetchone():
+            return []
+
+        cursor = await conn.execute(
+            _TOP_RANKING + "SELECT * FROM ranked WHERE place <= ? ORDER BY gender, place",
+            (season_starts_at(season), season_ends_at(season), len(prizes)),
         )
+        awarded = []
+        now = int(time.time())
+        for member in await cursor.fetchall():
+            days = prizes[member["place"] - 1]
+            if days <= 0:
+                continue
+            await conn.execute(
+                "INSERT INTO top_awards (season, gender, place, user_id, days, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (season, member["gender"], member["place"], member["user_id"], days, now),
+            )
+            await economy.extend_premium(conn, member["user_id"], days, now)
+            awarded.append(dict(member, days=days))
+        if awarded:
+            await conn.execute("INSERT INTO top_awarded_seasons (season) VALUES (?)", (season,))
         await conn.commit()
-        return bool(cur.rowcount)
-
-
-async def top_season_awarded(season: int) -> bool:
-    """Уже подводили итоги этой недели?"""
-    async with aiosqlite.connect(config.db_path) as conn:
-        cur = await conn.execute(
-            "SELECT COUNT(*) FROM top_awards WHERE season = ?", (season,)
-        )
-        row = await cur.fetchone()
-        return bool(row and row[0])
+        return awarded
 
 
 # ==========================================================================
@@ -1864,25 +1851,33 @@ async def profiles_viewed_count(user_id: int) -> int:
         return row[0] if row else 0
 
 
-PHOTO_PROFILE_FILTER = "anketa_done = 1 AND NULLIF(dating_photo_id, '') IS NOT NULL"
+ADMIN_MEDIA_FIELDS = {"photo": "dating_photo_id", "video": "dating_video_id"}
 
 
-async def admin_photo_profiles_page(page: int, page_size: int) -> tuple[int, int, list[dict]]:
-    """Возвращает число фотоанкет и запрошенную страницу из одного снимка базы."""
+def _admin_media_filter(kind: str) -> str:
+    return f"anketa_done = 1 AND NULLIF({ADMIN_MEDIA_FIELDS[kind]}, '') IS NOT NULL"
+
+
+async def admin_media_profiles_page(
+    kind: str, page: int, page_size: int, *, oldest_first: bool = False,
+) -> tuple[int, int, list[dict]]:
+    """Список анкет по дате добавления вложения из одного снимка базы."""
+    media_filter = _admin_media_filter(kind)
+    order = "ASC" if oldest_first else "DESC"
     async with aiosqlite.connect(config.db_path) as conn:
         conn.row_factory = aiosqlite.Row
         await conn.execute("BEGIN")
-        cur = await conn.execute(f"SELECT COUNT(*) FROM users WHERE {PHOTO_PROFILE_FILTER}")
+        cur = await conn.execute(f"SELECT COUNT(*) FROM users WHERE {media_filter}")
         total = (await cur.fetchone())[0]
         page = max(0, min(page, (total - 1) // page_size))
         cur = await conn.execute(
             f"""
-            SELECT user_id, username, name, age, is_active, banned,
+            SELECT user_id, username, name, age, is_active, banned, media_added_at, created_at,
                    COALESCE(moderation, 'approved') AS moderation
-            FROM users
-            WHERE {PHOTO_PROFILE_FILTER}
-            ORDER BY last_active DESC, user_id DESC
-            LIMIT ? OFFSET ?
+              FROM users
+             WHERE {media_filter}
+             ORDER BY COALESCE(media_added_at, created_at) {order}, user_id {order}
+             LIMIT ? OFFSET ?
             """,
             (page_size, page * page_size),
         )
@@ -1909,7 +1904,8 @@ async def admin_stats() -> dict:
 
         stats = {
             "profiles": await num(f"SELECT COUNT(*) FROM users WHERE {anketa}"),
-            "photo_profiles": await num(f"SELECT COUNT(*) FROM users WHERE {PHOTO_PROFILE_FILTER}"),
+            "photo_profiles": await num(f"SELECT COUNT(*) FROM users WHERE {_admin_media_filter('photo')}"),
+            "video_profiles": await num(f"SELECT COUNT(*) FROM users WHERE {_admin_media_filter('video')}"),
             "profiles_active": await num(
                 f"SELECT COUNT(*) FROM users WHERE {anketa} AND is_active = 1"
             ),
