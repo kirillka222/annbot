@@ -152,12 +152,12 @@ def has_links_or_mentions(text: str) -> bool:
     return False
 
 
-def is_russian_only(text: str) -> bool:
-    """Только кириллица (плюс пробелы и простая пунктуация)."""
+def is_russian_only(text: str, *, allow_digits: bool = False) -> bool:
+    """Только кириллица, пробелы, простая пунктуация и, при необходимости, цифры."""
     if not text:
         return False
-    pattern = r'^[а-яА-ЯёЁ\s\-.,!?]+$'
-    return bool(re.match(pattern, text))
+    digits = "0-9" if allow_digits else ""
+    return bool(re.fullmatch(rf'[а-яА-ЯёЁ{digits}\s\-.,!?]+', text))
 
 
 def is_letters_only(text: str) -> bool:
@@ -225,8 +225,8 @@ def validate_profile_bio(text: str, limit: int, premium: bool) -> tuple[bool, st
     plain = "".join(parts[::2]).strip()
     if len(plain) > limit:
         return False, f"❌ Слишком длинно: {len(plain)} символов из {limit}.\nСократи, пожалуйста."
-    if plain and not is_russian_only(plain):
-        return False, "❌ Описание пиши русскими буквами."
+    if plain and not is_russian_only(plain, allow_digits=True):
+        return False, "❌ В описании можно использовать русские буквы и цифры."
     if plain or not links:
         return validate_text(plain, "описание")
     return True, ""
