@@ -45,8 +45,8 @@ async def _check_progress(
     if interactive or due:
         try:
             member = await bot.get_chat_member(NEWS_CHANNEL, user_id, request_timeout=10)
-        except TelegramAPIError as exc:
-            logger.warning("Не удалось проверить подписку на %s: %s", NEWS_CHANNEL, type(exc).__name__)
+        except (TelegramAPIError, TimeoutError) as exc:
+            logger.warning("Не удалось проверить подписку на %s: %s", NEWS_CHANNEL, str(exc) or type(exc).__name__)
         else:
             subscribed = member.status in {"member", "administrator", "creator"}
     awarded = due and subscribed is True and (await economy.claim_tasks_reward(user_id, checked_at)) is not None
