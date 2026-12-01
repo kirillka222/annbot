@@ -12,7 +12,7 @@ import aiosqlite
 import db
 import dating_db
 import economy
-from handlers import admin, dating
+from handlers import admin, common, dating
 from profile_visibility import delete_card_messages, track_card
 from config import config
 
@@ -34,6 +34,52 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
             await db.get_or_create_user(uid,None)
             await dating_db.save_profile(uid,'Тест',23,gender,looking,None,f'fake{uid}')
 
+    async def test_start_uses_numbered_circles_in_order_before_creation(self):
+        # Both pinned circles belong to the same person, so a gender filter
+        # or deduplication by owner would replace one of the chosen circles.
+        first = await db.add_kruzhok(1002, "pinned_first")
+        second = await db.add_kruzhok(1002, "pinned_second")
+        await db.admin_set_pin_order(first, 1)
+        await db.admin_set_pin_order(second, 2)
+
+        events = []
+        message = SimpleNamespace(
+            from_user=SimpleNamespace(id=9001, first_name="Тест"),
+            chat=Chat(id=9001, type="private"),
+            answer=AsyncMock(side_effect=lambda *args, **kwargs: events.append("welcome")),
+        )
+        state = SimpleNamespace(clear=AsyncMock())
+        bot = SimpleNamespace(send_message=AsyncMock(side_effect=lambda *args, **kwargs: events.append("create")))
+        async def send_example(bot, chat_id, profile, *args, **kwargs):
+            events.append(profile["video_note_id"])
+            return object()
+
+        with (
+            patch.object(dating, "send_anketa_card", side_effect=send_example),
+            patch.object(dating_db, "random_onboarding_circles", AsyncMock()) as random_examples,
+        ):
+            await common._greet(message, state, bot)
+            self.assertEqual(events, ["welcome", "pinned_first", "pinned_second", "create"])
+            random_examples.assert_not_awaited()
+
+    async def test_explicit_start_slots_override_numbered_circles_and_skip_banned(self):
+        first = await db.add_kruzhok(1001, "numbered_first")
+        second = await db.add_kruzhok(1001, "numbered_second")
+        await db.admin_set_pin_order(first, 1)
+        await db.admin_set_pin_order(second, 2)
+        await dating_db.pin_onboarding_profile(1, 1002)
+        bot = SimpleNamespace(send_message=AsyncMock())
+
+        with patch.object(dating, "send_anketa_card", AsyncMock(return_value=object())) as send:
+            await dating.onboarding_flow(bot, 9001, 9001)
+            self.assertEqual([call.args[2]["video_note_id"] for call in send.await_args_list],
+                             ["numbered_first", "fake1002"])
+            await db.set_banned(1002, True)
+            send.reset_mock()
+            await dating.onboarding_flow(bot, 9001, 9001)
+            self.assertEqual([call.args[2]["video_note_id"] for call in send.await_args_list],
+                             ["numbered_first", "numbered_second"])
+
     async def test_weekly_top_separates_genders_and_keeps_all_media(self):
         for user_id, gender, media in (
             (1003, "female", {"dating_photo_id": "photo"}),
@@ -45,14 +91,17 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
         for user_id in (1001, 1002, 1003, 1004, 1005):
             await dating_db.add_like(2001, user_id)
         await dating_db.add_like(2002, 1005)
+        await dating_db.add_like(2002, 1003)
+        await dating_db.add_like(2002, 1004)
+        await dating_db.add_like(2003, 1003)
 
         girls = await dating_db.top_by_likes("female")
         boys = await dating_db.top_by_likes("male")
-        self.assertEqual([row["user_id"] for row in girls], [1002, 1003, 1004])
+        self.assertEqual([row["user_id"] for row in girls], [1003, 1004, 1002])
         self.assertEqual([row["user_id"] for row in boys], [1005, 1001])
-        self.assertEqual(girls[0]["video_note_id"], "fake1002")
-        self.assertEqual(girls[1]["dating_photo_id"], "photo")
-        self.assertEqual(girls[2]["dating_video_id"], "video")
+        self.assertEqual(girls[0]["dating_photo_id"], "photo")
+        self.assertEqual(girls[1]["dating_video_id"], "video")
+        self.assertEqual(girls[2]["video_note_id"], "fake1002")
         rank = await dating_db.top_position(1001)
         self.assertEqual((rank["place"], rank["participants"]), (2, 2))
 

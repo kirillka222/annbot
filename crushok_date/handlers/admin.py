@@ -1489,6 +1489,8 @@ async def cb_circle_pin_ask(callback: CallbackQuery, state: FSMContext) -> None:
         "Пришли номер, под которым показывать кружок:\n"
         "• <b>1</b> — показывать первым, <b>2</b> — вторым и т.д.\n"
         "• <b>0</b> — снять закрепление\n\n"
+        "Первые два номера также показываются новичкам после /start. "
+        "Если слот задан через /pinonboard, он имеет приоритет.\n\n"
         "Если номер занят, остальные закреплённые сдвинутся вниз.\n"
         "Отмена — /cancel"
     )
@@ -3072,15 +3074,14 @@ async def cmd_pin_onboard(message: Message) -> None:
 
     slot: 0 — первая показанная анкета, 1 — вторая.
 
-    Данные копируются в отдельную таблицу в момент закрепления: удаление
-    анкеты, скрытие или бан пользователя после этого витрину не затронут.
-    Чтобы обновить закреплённую анкету, закрепите тот же slot заново.
+    Снимок анкеты сохраняется в момент закрепления. Заблокированные
+    пользователи исключаются из показа.
     """
     if not _is_admin(message.from_user.id):
         return
 
     parts = (message.text or "").split()
-    if len(parts) != 3 or not parts[1].isdigit() or not parts[2].lstrip("-").isdigit():
+    if len(parts) != 3 or parts[1] not in {"0", "1"} or not parts[2].lstrip("-").isdigit():
         await message.answer(
             "<b>Закрепить анкету для знакомства новичка</b>\n\n"
             "<code>/pinonboard &lt;слот&gt; &lt;user_id&gt;</code>\n\n"
@@ -3103,8 +3104,7 @@ async def cmd_pin_onboard(message: Message) -> None:
 
     await message.answer(
         f"📌 Слот {slot} закреплён за анкетой <code>{user_id}</code>.\n\n"
-        "Анкета скопирована — удаление или блокировка исходной "
-        "анкеты теперь не повлияют на витрину.",
+        f"Новички увидят эту анкету после /start под номером {slot + 1}.",
         parse_mode="HTML",
     )
 
@@ -3136,7 +3136,8 @@ async def cmd_onboard_pins(message: Message, bot: Bot) -> None:
     pins = await dating_db.get_onboarding_pins()
     if not pins:
         await message.answer(
-            "Закреплённых анкет нет — новичкам показываются случайные."
+            "Через /pinonboard пока ничего не закреплено. "
+            "Для приветствия используются первые два закрепления из /circles, если они есть."
         )
         return
 

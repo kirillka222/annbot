@@ -1376,6 +1376,23 @@ async def was_seen(viewer_id: int, target_id: int) -> str | None:
         return row[0] if row else None
 
 
+async def get_numbered_onboarding_circles() -> list[dict]:
+    """Два первых закрепления из /circles в формате анкеты для /start."""
+    async with aiosqlite.connect(config.db_path) as conn:
+        conn.row_factory = aiosqlite.Row
+        cursor = await conn.execute(
+            """
+            SELECT k.pin_order - 1 AS slot, u.user_id, u.username, u.name, u.age,
+                   u.gender, u.bio, k.video_id AS video_note_id, u.premium_until
+              FROM kruzhki k
+              JOIN users u ON u.user_id = k.owner_id
+             WHERE k.pin_order IN (1, 2) AND u.banned = 0 AND k.video_id != ''
+             ORDER BY k.pin_order, k.kruzhok_id
+            """
+        )
+        return [dict(row) for row in await cursor.fetchall()]
+
+
 async def random_onboarding_circles(exclude_id: int, gender: str, limit: int = 3) -> list[dict]:
     """Случайные активные анкеты с кружками нужного пола для знакомства новичка."""
     async with aiosqlite.connect(config.db_path) as conn:

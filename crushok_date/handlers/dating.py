@@ -497,9 +497,7 @@ async def start_anketa_wizard(
 # ЗНАКОМСТВО С БОТОМ (демо-анкеты для новичка)
 # ==========================================================================
 #
-# Новичку показываем две настоящие анкеты — женскую и мужскую — с теми же
-# кнопками, что в ленте. Любая оценка упирается в предложение создать свою
-# анкету: так человек сначала понимает ценность, а потом уже заполняет.
+# Новичок видит два примера анкет с кнопками ленты перед созданием своей.
 
 ONBOARDING_CTA = (
     "💌 Чтобы смотреть анкеты и ставить реакции, нужна своя анкета.\n"
@@ -522,46 +520,77 @@ def onboarding_kb() -> InlineKeyboardMarkup:
     ])
 
 
-async def _send_onboarding_circle(bot: Bot, chat_id: int, profile: dict) -> bool:
-    try:
-        card = await send_anketa_card(
-            bot, chat_id, profile, format_profile(profile), onboarding_kb(), public=True,
-        )
-    except TelegramAPIError as exc:
-        logger.warning("Не удалось показать демо-кружок: %s", type(exc).__name__)
-        return False
-    return card is not None
+def _onboarding_file(profile: dict) -> str | None:
+    return profile.get("video_note_id") or profile.get("dating_photo_id") or profile.get("dating_video_id")
+
+
+async def _show_onboarding_candidate(
+    bot: Bot, chat_id: int, candidates: list[dict], excluded: set[str],
+) -> str | None:
+    for profile in candidates:
+        file_id = _onboarding_file(profile)
+        if not file_id or file_id in excluded:
+            continue
+        try:
+            card = await send_anketa_card(
+                bot, chat_id, profile, format_profile(profile), onboarding_kb(), public=True,
+            )
+        except TelegramAPIError as exc:
+            logger.warning("Не удалось показать пример анкеты на /start: %s", exc)
+        else:
+            if card is not None:
+                return file_id
+    return None
+
+
+async def _configured_onboarding_circles(user_id: int) -> list[dict]:
+    profiles = []
+    for target_id in config.onboarding_profiles:
+        if target_id == user_id:
+            continue
+        profile = await dating_db.get_profile(target_id)
+        if (profile and profile.get("video_note_id") and profile.get("anketa_done")
+                and profile.get("is_active") and not profile.get("banned")
+                and profile.get("moderation") == dating_db.MOD_APPROVED):
+            profiles.append(profile)
+    return profiles
 
 
 async def onboarding_flow(bot: Bot, chat_id: int, user_id: int) -> None:
-    """Показывает женский и мужской кружки, затем предлагает создать анкету."""
+    """Сначала показывает закрепления по номерам, затем предлагает создать анкету."""
     try:
-        pins = await dating_db.get_onboarding_pins(public=True)
-        fixed = []
-        for target_id in config.onboarding_profiles:
-            if target_id == user_id:
-                continue
-            profile = await dating_db.get_profile(target_id)
-            if (profile and profile.get("video_note_id") and profile.get("anketa_done")
-                    and profile.get("is_active") and not profile.get("banned")
-                    and profile.get("moderation") == dating_db.MOD_APPROVED):
-                fixed.append(profile)
+        # Явное закрепление для /start имеет приоритет в своём слоте.
+        pins = [
+            profile for profile in (
+                *await dating_db.get_onboarding_pins(public=True),
+                *await dating_db.get_numbered_onboarding_circles(),
+            )
+            if profile["slot"] in (0, 1)
+            and profile.get("source_user_id", profile.get("user_id")) != user_id
+        ]
+        reserved = {file_id for profile in pins if (file_id := _onboarding_file(profile))}
+        shown: set[str] = set()
+        fixed = None
 
-        for gender in ("female", "male"):
-            preferred = [
-                profile for profile in (*pins, *fixed)
-                if profile.get("gender") == gender and profile.get("video_note_id")
-                and profile.get("source_user_id", profile.get("user_id")) != user_id
-            ]
-            for profile in preferred:
-                if await _send_onboarding_circle(bot, chat_id, profile):
-                    break
-            else:
-                for profile in await dating_db.random_onboarding_circles(user_id, gender):
-                    if await _send_onboarding_circle(bot, chat_id, profile):
-                        break
+        for slot, gender in enumerate(("female", "male")):
+            file_id = await _show_onboarding_candidate(
+                bot, chat_id, [profile for profile in pins if profile["slot"] == slot], shown,
+            )
+            if not file_id:
+                if fixed is None:
+                    fixed = await _configured_onboarding_circles(user_id)
+                excluded = reserved | shown
+                file_id = await _show_onboarding_candidate(
+                    bot, chat_id, [profile for profile in fixed if profile["gender"] == gender], excluded,
+                )
+                if not file_id:
+                    file_id = await _show_onboarding_candidate(
+                        bot, chat_id, await dating_db.random_onboarding_circles(user_id, gender), excluded,
+                    )
+            if file_id:
+                shown.add(file_id)
     except Exception:
-        logger.exception("Не удалось подобрать кружки для знакомства")
+        logger.exception("Не удалось подобрать анкеты для знакомства")
 
     await send_onboarding_cta(bot, chat_id)
 
@@ -3098,7 +3127,8 @@ async def build_top_text(user_id: int) -> str:
     ranking = await dating_db.top_position(user_id)
     text = (
         f"{pe(config.icon_cup, '🏆')} <b>Топ недели</b>\n\n"
-        "Парни и девушки соревнуются отдельно. Место зависит от числа лайков за неделю.\n\n"
+        "Парни и девушки соревнуются отдельно. Место зависит от числа лайков за неделю. "
+        "Участвуют анкеты с фото, видео и кружками.\n\n"
         "<b>Призы в каждой категории</b>\n"
         f"{medal(1)} 1 место — премиум на {config.top_prize_first} дн.\n"
         f"{medal(2)} 2 место — премиум на {config.top_prize_second} дн.\n"
