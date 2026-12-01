@@ -55,7 +55,7 @@ WELCOME_BACK = (
 # /START
 # ==========================================================================
 
-async def _greet(message: Message, state: FSMContext, bot: Bot) -> None:
+async def _greet(message: Message, state: FSMContext, bot: Bot, *, first_start: bool) -> None:
     """Общая логика приветствия: новичка ведём в анкету, остальных — в меню."""
     await state.clear()
     user_id = message.from_user.id
@@ -69,11 +69,13 @@ async def _greet(message: Message, state: FSMContext, bot: Bot) -> None:
     )
 
     if not has_anketa:
-        await message.answer(WELCOME_NEW.format(name=name), parse_mode="HTML")
+        from handlers.dating import onboarding_flow, send_onboarding_cta
 
-        from handlers.dating import onboarding_flow
-
-        await onboarding_flow(bot, message.chat.id, user_id)
+        if first_start:
+            await message.answer(WELCOME_NEW.format(name=name), parse_mode="HTML")
+            await onboarding_flow(bot, message.chat.id, user_id)
+        else:
+            await send_onboarding_cta(bot, message.chat.id)
         return
 
     keyboard = MAIN_MENU if profile.get("is_active") else SLEEP_MENU
@@ -112,9 +114,8 @@ async def cmd_start_ref(
             pass
 
     await db.log_bot_start(message.from_user.id, is_new=existing is None)
-    await db.mark_started(message.from_user.id)
-
-    await _greet(message, state, bot)
+    first_start = await db.mark_started(message.from_user.id)
+    await _greet(message, state, bot, first_start=first_start)
 
 
 @router.message(CommandStart())
@@ -123,9 +124,8 @@ async def cmd_start(message: Message, state: FSMContext, bot: Bot) -> None:
     await db.get_or_create_user(message.from_user.id, message.from_user.username)
 
     await db.log_bot_start(message.from_user.id, is_new=existing is None)
-    await db.mark_started(message.from_user.id)
-
-    await _greet(message, state, bot)
+    first_start = await db.mark_started(message.from_user.id)
+    await _greet(message, state, bot, first_start=first_start)
 
 
 @router.message(Command("help"))

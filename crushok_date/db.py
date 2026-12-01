@@ -1349,14 +1349,16 @@ async def is_first_start(user_id: int) -> bool:
         return True  # Если пользователя нет - считаем первым разом
 
 
-async def mark_started(user_id: int) -> None:
-    """Отметить, что пользователь уже запускал бота."""
+async def mark_started(user_id: int) -> bool:
+    """Отмечает первый запуск и возвращает True только для него."""
     async with aiosqlite.connect(config.db_path) as db:
-        await db.execute(
-            "UPDATE users SET first_start = 0 WHERE user_id = ?",
-            (user_id,)
+        cursor = await db.execute(
+            "UPDATE users SET first_start = 0 WHERE user_id = ? AND first_start = 1",
+            (user_id,),
         )
         await db.commit()
+        return bool(cursor.rowcount)
+
 
 # ========== КУПЛЕННЫЕ ПРОСМОТРЫ ==========
 

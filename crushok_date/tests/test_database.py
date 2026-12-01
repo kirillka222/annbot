@@ -44,7 +44,7 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
 
         events = []
         message = SimpleNamespace(
-            from_user=SimpleNamespace(id=9001, first_name="Тест"),
+            from_user=SimpleNamespace(id=9001, username=None, first_name="Тест"),
             chat=Chat(id=9001, type="private"),
             answer=AsyncMock(side_effect=lambda *args, **kwargs: events.append("welcome")),
         )
@@ -58,8 +58,12 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
             patch.object(dating, "send_anketa_card", side_effect=send_example),
             patch.object(dating_db, "random_onboarding_circles", AsyncMock()) as random_examples,
         ):
-            await common._greet(message, state, bot)
+            await common.cmd_start(message, state, bot)
             self.assertEqual(events, ["welcome", "pinned_first", "pinned_second", "create"])
+
+            events.clear()
+            await common.cmd_start_ref(message, SimpleNamespace(args="1001"), state, bot)
+            self.assertEqual(events, ["create"])
             random_examples.assert_not_awaited()
 
     async def test_explicit_start_slots_override_numbered_circles_and_skip_banned(self):
