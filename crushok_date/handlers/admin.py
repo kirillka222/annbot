@@ -161,7 +161,7 @@ ADMIN_PANEL_TEXT = (
     "<code>/user id</code> или <code>/user @username</code> — карточка со статистикой\n"
     "<code>/deluser id</code> или <code>/deluser @username</code> — удалить\n"
     "<code>/circles</code> — все кружки · <code>/photos</code> — анкеты с фото\n"
-    "<code>/videos</code> — анкеты с видео\n"
+    "<code>/videos</code> — анкеты с видео · <code>/pinboard</code> — закрепления для /start\n"
     "<code>/stats</code> — общая статистика\n\n"
     "<code>/vipmail</code> — предпросмотр и отправка рассылки Premium\n"
     "<code>/createfake</code> — создать анкету бота · <code>/fakes</code> — управление\n\n"
@@ -3127,33 +3127,42 @@ async def cmd_unpin_onboard(message: Message) -> None:
     )
 
 
-@router.message(Command("onboardpins"))
+@router.message(Command("onboardpins", "pinboard"))
 async def cmd_onboard_pins(message: Message, bot: Bot) -> None:
-    """/onboardpins — что сейчас закреплено, с показом анкет."""
+    """Предпросмотр закреплений для первого /start."""
     if not _is_admin(message.from_user.id):
         return
 
-    pins = await dating_db.get_onboarding_pins()
+    pins = await dating_db.get_start_pin_candidates()
     if not pins:
         await message.answer(
-            "Через /pinonboard пока ничего не закреплено. "
-            "Для приветствия используются первые два закрепления из /circles, если они есть."
+            "Для первого /start закреплений пока нет. "
+            "Задай номера 1 и 2 в /circles или слоты 0 и 1 через /pinonboard."
         )
         return
 
-    await message.answer(f"📌 <b>Закреплено: {len(pins)}</b>", parse_mode="HTML")
+    await message.answer("📌 <b>Закрепления для первого /start</b>", parse_mode="HTML")
 
     from handlers.dating import format_profile, is_invalid_profile_media, send_anketa_card
 
+    shown_slots = set()
     for pin in pins:
-        text = format_profile(pin, header=f"Слот {pin['slot']}")
-        text += (
-            f"\n\nИсточник: <code>{pin['source_user_id']}</code>\n"
-            f"Снять: <code>/unpinonboard {pin['slot']}</code>"
-        )
+        slot = pin["slot"]
+        if slot in shown_slots:
+            continue
+        if "kruzhok_id" in pin:
+            source = f"Кружок <code>#{pin['kruzhok_id']}</code> из /circles"
+        else:
+            source = (
+                f"Анкета <code>{pin['source_user_id']}</code> закреплена через /pinonboard\n"
+                f"Снять: <code>/unpinonboard {slot}</code>"
+            )
+        text = f"{format_profile(pin, header=f'Позиция {slot + 1}')}\n\n{source}"
         try:
             await send_anketa_card(bot, message.chat.id, pin, text)
         except TelegramBadRequest as exc:
             if not is_invalid_profile_media(exc):
                 raise
-            await message.answer(text + "\nВложение анкеты не открывается.", parse_mode="HTML")
+            await message.answer(f"Вложение для позиции {slot + 1} не открывается.", parse_mode="HTML")
+        else:
+            shown_slots.add(slot)

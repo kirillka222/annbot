@@ -1382,7 +1382,7 @@ async def get_numbered_onboarding_circles() -> list[dict]:
         conn.row_factory = aiosqlite.Row
         cursor = await conn.execute(
             """
-            SELECT k.pin_order - 1 AS slot, u.user_id, u.username, u.name, u.age,
+            SELECT k.pin_order - 1 AS slot, k.kruzhok_id, u.user_id, u.username, u.name, u.age,
                    u.gender, u.bio, k.video_id AS video_note_id, u.premium_until
               FROM kruzhki k
               JOIN users u ON u.user_id = k.owner_id
@@ -1391,6 +1391,16 @@ async def get_numbered_onboarding_circles() -> list[dict]:
             """
         )
         return [dict(row) for row in await cursor.fetchall()]
+
+
+async def get_start_pin_candidates() -> list[dict]:
+    """Закрепления для двух позиций /start, в порядке приоритета внутри каждой."""
+    pins = [
+        *await get_onboarding_pins(public=True),
+        *await get_numbered_onboarding_circles(),
+    ]
+    return sorted((profile for profile in pins if profile["slot"] in (0, 1)),
+                  key=lambda profile: profile["slot"])
 
 
 async def random_onboarding_circles(exclude_id: int, gender: str, limit: int = 3) -> list[dict]:

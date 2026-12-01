@@ -84,6 +84,27 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([call.args[2]["video_note_id"] for call in send.await_args_list],
                              ["numbered_first", "numbered_second"])
 
+    async def test_pinboard_previews_start_pins_in_slot_order(self):
+        older = await db.add_kruzhok(1001, "numbered_first")
+        newer = await db.add_kruzhok(1001, "numbered_second")
+        await db.admin_set_pin_order(older, 1)
+        await db.admin_set_pin_order(newer, 2)
+        await dating_db.pin_onboarding_profile(1, 1002)
+        message = SimpleNamespace(
+            chat=Chat(id=9001, type="private"), from_user=SimpleNamespace(id=9001),
+            answer=AsyncMock(),
+        )
+
+        with (
+            patch.object(admin.config, "admin_ids", [9001]),
+            patch.object(dating, "send_anketa_card", AsyncMock()) as send,
+        ):
+            await admin.cmd_onboard_pins(message, object())
+            self.assertEqual([call.args[2]["video_note_id"] for call in send.await_args_list],
+                             ["numbered_first", "fake1002"])
+            self.assertIn("Позиция 1", send.await_args_list[0].args[3])
+            self.assertIn("Позиция 2", send.await_args_list[1].args[3])
+
     async def test_weekly_top_separates_genders_and_keeps_all_media(self):
         for user_id, gender, media in (
             (1003, "female", {"dating_photo_id": "photo"}),

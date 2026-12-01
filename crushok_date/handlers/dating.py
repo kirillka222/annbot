@@ -561,12 +561,8 @@ async def onboarding_flow(bot: Bot, chat_id: int, user_id: int) -> None:
     try:
         # Явное закрепление для /start имеет приоритет в своём слоте.
         pins = [
-            profile for profile in (
-                *await dating_db.get_onboarding_pins(public=True),
-                *await dating_db.get_numbered_onboarding_circles(),
-            )
-            if profile["slot"] in (0, 1)
-            and profile.get("source_user_id", profile.get("user_id")) != user_id
+            profile for profile in await dating_db.get_start_pin_candidates()
+            if profile.get("source_user_id", profile.get("user_id")) != user_id
         ]
         reserved = {file_id for profile in pins if (file_id := _onboarding_file(profile))}
         shown: set[str] = set()
