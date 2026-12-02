@@ -55,8 +55,7 @@ def pe(emoji_id: str, fallback: str) -> str:
 def perks_text() -> str:
     """Список привилегий с премиум-эмодзи из .env."""
     return (
-        f"{pe(config.icon_perk_unlimited, '♾')} <b>Безлимит анкет</b> — "
-        f"без дневного лимита в {config.daily_profile_limit}\n"
+        f"{pe(config.icon_perk_unlimited, '♾')} <b>Безлимит анкет</b>\n"
         f"{pe(config.icon_perk_back, '⬅️')} <b>Возврат к предыдущей анкете</b> — "
         f"передумал? верни и переоцени\n"
         f"{pe(config.icon_perk_boost, '⚡️')} <b>Буст каждый день</b> — раз в сутки "
@@ -112,11 +111,7 @@ async def build_premium_text(user_id: int, *, until: int | None = None) -> str:
         line = "<b>Бессрочная подписка</b>" if left == "бессрочно" else f"Осталось: <b>{left}</b>"
         head = f"⭐ <b>Премиум активен</b>\n{line}\n\n"
     else:
-        head = (
-            "⭐ <b>Премиум</b>\n\n"
-            f"Без подписки можно смотреть {config.daily_profile_limit} анкет "
-            "в сутки.\n\n"
-        )
+        head = "⭐ <b>Премиум</b>\n\n"
 
     text = head + "<b>Что даёт подписка:</b>\n" + perks_text()
 

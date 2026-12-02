@@ -379,11 +379,6 @@ async def reset_daily(user_id: int) -> None:
         await conn.commit()
 
 
-def seconds_to_midnight() -> int:
-    """Сколько секунд до обнуления лимита."""
-    return DAY - int(time.time()) % DAY
-
-
 async def economy_stats() -> dict:
     async with aiosqlite.connect(config.db_path) as conn:
         async def scalar(sql: str, args: tuple = ()) -> int:

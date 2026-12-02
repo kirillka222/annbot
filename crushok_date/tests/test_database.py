@@ -12,7 +12,7 @@ import aiosqlite
 import db
 import dating_db
 import economy
-from handlers import admin, common, dating
+from handlers import admin, common, dating, premium
 from profile_visibility import delete_card_messages, track_card
 from config import config
 
@@ -33,6 +33,46 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
         for uid,gender,looking in [(1001,'male','female'),(1002,'female','male')]:
             await db.get_or_create_user(uid,None)
             await dating_db.save_profile(uid,'Тест',23,gender,looking,None,f'fake{uid}')
+
+    async def test_feed_stops_at_100_silently_and_premium_keeps_browsing(self):
+        async with aiosqlite.connect(config.db_path) as conn:
+            await conn.execute(
+                "INSERT INTO dating_daily (user_id, day, shown) VALUES (?, ?, ?)",
+                (1001, economy._today(), 99),
+            )
+            await conn.commit()
+
+        now = datetime.now(timezone.utc)
+        bot = SimpleNamespace(
+            send_message=AsyncMock(),
+            send_video_note=AsyncMock(return_value=SimpleNamespace(message_id=7, date=now)),
+        )
+        state = SimpleNamespace(
+            get_data=AsyncMock(return_value={}), update_data=AsyncMock(),
+            set_state=AsyncMock(), clear=AsyncMock(),
+        )
+        card = SimpleNamespace(message_id=8, date=now)
+        with patch.object(dating, "_send_anketa_description", AsyncMock(return_value=card)) as send:
+            await dating.show_next_profile(bot, 1001, 1001, state, mode="feed")
+            self.assertEqual(await economy.daily_shown(1001), 100)
+            send.assert_awaited_once()
+
+            await dating.show_next_profile(bot, 1001, 1001, state, mode="feed")
+            send.assert_awaited_once()
+            state.clear.assert_awaited_once()
+            self.assertEqual(
+                bot.send_message.await_args.args[1],
+                "Вы просмотрели слишком много анкет. Подождите и вернитесь снова.",
+            )
+
+            await economy.grant_premium(1001, 1)
+            self.assertIsNone(await economy.daily_left(1001))
+            await dating.show_next_profile(bot, 1001, 1001, state, mode="feed")
+            self.assertEqual(send.await_count, 2)
+
+        premium_menu = await premium.build_premium_text(1001, until=0)
+        self.assertIn("<b>Безлимит анкет</b>", premium_menu)
+        self.assertNotIn("Без подписки", premium_menu)
 
     async def test_start_uses_numbered_circles_in_order_before_creation(self):
         # Both pinned circles belong to the same person, so a gender filter

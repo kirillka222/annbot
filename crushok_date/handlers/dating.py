@@ -1332,24 +1332,11 @@ async def _limit_reached(
     if left is None or left > 0:
         return False
 
-    hours = economy.seconds_to_midnight() // 3600 + 1
     await state.clear()
-
-    keyboard = InlineKeyboardMarkup(
-        inline_keyboard=[
-            [InlineKeyboardButton(
-                text="⭐ Снять лимит — Премиум", callback_data="prem:menu"
-            )]
-        ]
-    )
     await bot.send_message(
         chat_id,
-        f"🚦 <b>На сегодня всё</b>\n\n"
-        f"Сегодня показано {config.daily_profile_limit} анкет — "
-        f"лимит обновится через {hours} ч.\n\n"
-        f"С премиумом лимита нет вообще, плюс бесплатный буст каждый день.",
-        reply_markup=keyboard,
-        parse_mode="HTML",
+        "Вы просмотрели слишком много анкет. Подождите и вернитесь снова.",
+        reply_markup=MAIN_MENU,
     )
     return True
 
@@ -2169,8 +2156,8 @@ FAQ_TEXT = (
     "<b>Можно ли передумать?</b>\n"
     "Да, кнопка «Предыдущая» под анкетой вернёт её и позволит поменять "
     "оценку. Кнопка доступна с премиумом.\n\n"
-    "<b>Сколько анкет в день?</b>\n"
-    "{limit} без подписки, с премиумом — без ограничений.\n\n"
+    "<b>Что даёт Premium в ленте?</b>\n"
+    "Безлимит анкет.\n\n"
     "<b>Что за топ недели?</b>\n"
     "Место в таблице — по числу лайков за текущую неделю. В воскресенье "
     "трое первых получают премиум: {first}, {second} и {third} дн., "
@@ -2266,7 +2253,6 @@ async def cb_info(callback: CallbackQuery, bot: Bot) -> None:
         text = FAQ_TEXT.format(
             min_sec=config.min_circle_seconds,
             max_sec=config.max_circle_seconds,
-            limit=config.daily_profile_limit,
             boost=config.boost_minutes,
             first=config.top_prize_first,
             second=config.top_prize_second,
