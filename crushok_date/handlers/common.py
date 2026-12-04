@@ -113,7 +113,10 @@ async def cmd_start_ref(
         except Exception:
             pass
 
-    await db.log_bot_start(message.from_user.id, is_new=existing is None)
+    await db.log_bot_start(
+        message.from_user.id, is_new=existing is None,
+        first_name=message.from_user.first_name, username=message.from_user.username,
+    )
     first_start = await db.mark_started(message.from_user.id)
     await _greet(message, state, bot, first_start=first_start)
 
@@ -123,7 +126,10 @@ async def cmd_start(message: Message, state: FSMContext, bot: Bot) -> None:
     existing = await db.get_user(message.from_user.id)
     await db.get_or_create_user(message.from_user.id, message.from_user.username)
 
-    await db.log_bot_start(message.from_user.id, is_new=existing is None)
+    await db.log_bot_start(
+        message.from_user.id, is_new=existing is None,
+        first_name=message.from_user.first_name, username=message.from_user.username,
+    )
     first_start = await db.mark_started(message.from_user.id)
     await _greet(message, state, bot, first_start=first_start)
 

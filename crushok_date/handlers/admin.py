@@ -8,7 +8,7 @@ from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command, CommandObject
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import Message, InlineKeyboardMarkup, InlineKeyboardButton, CallbackQuery
+from aiogram.types import Message, InlineKeyboardMarkup, InlineKeyboardButton, CallbackQuery, LinkPreviewOptions
 
 import aiosqlite
 import dating_db
@@ -233,6 +233,7 @@ async def admin_stats(callback: CallbackQuery) -> None:
                 InlineKeyboardButton(text="📷 Анкеты с фото", callback_data="app:0"),
                 InlineKeyboardButton(text="🎬 Анкеты с видео", callback_data="avp:0"),
             ],
+            [InlineKeyboardButton(text="🚀 Запустили за 24 часа", callback_data="starts24:0")],
             [InlineKeyboardButton(text="🔗 Реферальные ссылки в био", callback_data="rbio:0")],
             [InlineKeyboardButton(text="« Назад", callback_data="admin_back")]
         ]
@@ -887,6 +888,7 @@ async def cmd_delete_all_circles(message: Message) -> None:
 def _stats_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
+            [InlineKeyboardButton(text="🚀 Кто запустил бота за 24 часа", callback_data="starts24:0")],
             [InlineKeyboardButton(text="📹 Кружки", callback_data="acp:0")],
             [
                 InlineKeyboardButton(text="📷 Анкеты с фото", callback_data="app:0"),
@@ -1006,6 +1008,56 @@ async def _build_stats_text() -> str:
             lines.append(f"{i}. {_fmt_user_label(row)} — {row['invited']} чел.")
 
     return "\n".join(lines)
+
+
+@router.callback_query(F.data.regexp(r"^starts24:[0-9]{1,9}$"))
+async def cb_recent_bot_starters(callback: CallbackQuery) -> None:
+    message = callback.message
+    if not _is_admin(callback.from_user.id):
+        await safe_answer(callback, "⛔ Нет доступа", show_alert=True)
+        return
+    if not isinstance(message, Message) or message.chat.type != "private":
+        await safe_answer(callback, "Открой статистику в личном чате с ботом.", show_alert=True)
+        return
+    await safe_answer(callback)
+
+    page_size = 15
+    requested_page = int(callback.data.split(":")[1])
+    total, page, users = await db.recent_bot_starters_page(requested_page, page_size)
+    pages = max(1, (total + page_size - 1) // page_size)
+    lines = [f"🚀 <b>Запустили бота за последние 24 часа</b> · <b>{total}</b>", ""]
+    for user in users:
+        name = esc((user["name"] or user["telegram_first_name"] or "Имя неизвестно")[:60])
+        age = esc(user["age"]) if user["age"] is not None else "возраст не указан"
+        username = esc(user["username"])
+        user_id = user["user_id"]
+        link = (
+            f'<a href="https://t.me/{username}">@{username}</a>' if username
+            else f'<a href="tg://user?id={user_id}">Telegram</a> · <code>{user_id}</code>'
+        )
+        lines.append(f"<b>{name}</b> · {age} · {link}")
+    if not users:
+        lines.append("За последние 24 часа запусков не было.")
+
+    rows = []
+    if pages > 1:
+        navigation = []
+        if page > 0:
+            navigation.append(InlineKeyboardButton(text="⬅️", callback_data=f"starts24:{page - 1}"))
+        navigation.append(InlineKeyboardButton(text=f"{page + 1}/{pages}", callback_data="acnoop"))
+        if page + 1 < pages:
+            navigation.append(InlineKeyboardButton(text="➡️", callback_data=f"starts24:{page + 1}"))
+        rows.append(navigation)
+    rows.append([InlineKeyboardButton(text="« К статистике", callback_data="stats_refresh")])
+
+    try:
+        await message.edit_text(
+            "\n".join(lines), reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+            parse_mode="HTML", link_preview_options=LinkPreviewOptions(is_disabled=True),
+        )
+    except TelegramBadRequest as exc:
+        if "message is not modified" not in exc.message.lower():
+            raise
 
 
 @router.callback_query(F.data.regexp(r"^rbio:[0-9]{1,9}$"))

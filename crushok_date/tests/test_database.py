@@ -34,11 +34,11 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
             await db.get_or_create_user(uid,None)
             await dating_db.save_profile(uid,'Тест',23,gender,looking,None,f'fake{uid}')
 
-    async def test_feed_stops_at_100_silently_and_premium_keeps_browsing(self):
+    async def test_feed_stops_at_50_and_premium_keeps_browsing(self):
         async with aiosqlite.connect(config.db_path) as conn:
             await conn.execute(
                 "INSERT INTO dating_daily (user_id, day, shown) VALUES (?, ?, ?)",
-                (1001, economy._today(), 99),
+                (1001, economy._today(), 49),
             )
             await conn.commit()
 
@@ -54,7 +54,7 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
         card = SimpleNamespace(message_id=8, date=now)
         with patch.object(dating, "_send_anketa_description", AsyncMock(return_value=card)) as send:
             await dating.show_next_profile(bot, 1001, 1001, state, mode="feed")
-            self.assertEqual(await economy.daily_shown(1001), 100)
+            self.assertEqual(await economy.daily_shown(1001), 50)
             send.assert_awaited_once()
 
             await dating.show_next_profile(bot, 1001, 1001, state, mode="feed")

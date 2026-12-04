@@ -11,6 +11,7 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (
     user_id      INTEGER PRIMARY KEY,
     username     TEXT,
+    telegram_first_name TEXT,
     coins        INTEGER NOT NULL DEFAULT 0,
     name         TEXT,
     age          INTEGER,
@@ -220,6 +221,10 @@ async def init_db() -> None:
         cur = await db.execute("PRAGMA table_info(ref_bio_checks)")
         if "present_since" not in {row[1] for row in await cur.fetchall()}:
             await db.execute("ALTER TABLE ref_bio_checks ADD COLUMN present_since INTEGER")
+
+        cur = await db.execute("PRAGMA table_info(users)")
+        if "telegram_first_name" not in {row[1] for row in await cur.fetchall()}:
+            await db.execute("ALTER TABLE users ADD COLUMN telegram_first_name TEXT")
 
         # МИГРАЦИЯ: добавляем колонку gender, если её нет
         try:
@@ -1665,7 +1670,10 @@ async def gate_reset_user(user_id: int) -> None:
 # ЖУРНАЛ ЗАПУСКОВ БОТА (/start)
 # ==========================================================================
 
-async def log_bot_start(user_id: int, is_new: bool = False) -> None:
+async def log_bot_start(
+    user_id: int, is_new: bool = False, *,
+    first_name: str | None = None, username: str | None = None,
+) -> None:
     """Записывает факт запуска бота командой /start.
 
     is_new=True - это первый /start пользователя (новая регистрация).
@@ -1673,11 +1681,45 @@ async def log_bot_start(user_id: int, is_new: bool = False) -> None:
     показывает, как часто люди возвращаются в бот.
     """
     async with aiosqlite.connect(config.db_path) as db:
+        if first_name is not None:
+            await db.execute(
+                "UPDATE users SET telegram_first_name = ?, username = ? WHERE user_id = ?",
+                (first_name, username, user_id),
+            )
         await db.execute(
             "INSERT INTO bot_starts (user_id, is_new, started_at) VALUES (?, ?, ?)",
             (user_id, 1 if is_new else 0, int(time.time())),
         )
         await db.commit()
+
+
+async def recent_bot_starters_page(page: int, page_size: int) -> tuple[int, int, list[dict]]:
+    """Уникальные запуски за последние 24 часа, по времени последнего запуска."""
+    since = int(time.time()) - 86400
+    async with aiosqlite.connect(config.db_path) as conn:
+        conn.row_factory = aiosqlite.Row
+        await conn.execute("BEGIN")
+        cur = await conn.execute(
+            "SELECT COUNT(DISTINCT user_id) FROM bot_starts WHERE started_at >= ?", (since,)
+        )
+        total = (await cur.fetchone())[0]
+        page = max(0, min(page, (total - 1) // page_size))
+        cur = await conn.execute(
+            """
+            SELECT s.user_id, u.username, u.name, u.telegram_first_name, u.age
+              FROM (
+                SELECT user_id, MAX(started_at) AS last_started
+                  FROM bot_starts
+                 WHERE started_at >= ?
+                 GROUP BY user_id
+              ) s
+              LEFT JOIN users u ON u.user_id = s.user_id
+             ORDER BY s.last_started DESC, s.user_id DESC
+             LIMIT ? OFFSET ?
+            """,
+            (since, page_size, page * page_size),
+        )
+        return total, page, [dict(row) for row in await cur.fetchall()]
 
 
 # ==========================================================================

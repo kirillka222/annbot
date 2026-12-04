@@ -138,7 +138,7 @@ class Config:
 
     # ===== ЛИМИТ АНКЕТ В СУТКИ =====
     # Сколько анкет можно посмотреть за день без премиума.
-    daily_profile_limit: int = 100
+    daily_profile_limit: int = 50
 
     # Контакт поддержки: показывается забаненным
     support_username: str = os.getenv("SUPPORT_USERNAME", "")
